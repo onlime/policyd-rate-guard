@@ -23,6 +23,7 @@ def test_defaults() -> None:
     assert settings.db.unix_socket is None
     assert settings.webhook.enabled is False
     assert settings.message_retention == 0
+    assert settings.networks_alert_threshold == 0  # off
 
 
 def test_values_and_backward_compatible_names() -> None:
@@ -43,6 +44,7 @@ def test_values_and_backward_compatible_names() -> None:
         'LOG_FILE': '/var/log/x.log',
         'SYSLOG': 'yes',
         'MESSAGE_RETENTION': '365',
+        'NETWORKS_ALERT_THRESHOLD': '10',
         'SENTRY_DSN': 'https://key@example.invalid/1',
     })  # fmt: skip
     assert settings.db.port == 3307
@@ -55,6 +57,7 @@ def test_values_and_backward_compatible_names() -> None:
     assert settings.log_file == Path('/var/log/x.log')
     assert settings.syslog is True
     assert settings.message_retention == 365
+    assert settings.networks_alert_threshold == 10
     assert settings.secrets() == ['pw', 'https://key@example.invalid/1']
 
 

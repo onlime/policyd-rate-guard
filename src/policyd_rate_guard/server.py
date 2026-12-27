@@ -18,7 +18,7 @@ from typing import Any
 from .config import Settings
 from .log import queue_id_context
 from .protocol import PolicyRequest, format_response, parse_request, sanitize
-from .service import INVALID_ACTION, Handover, Outcome, PolicyService
+from .service import INVALID_REQUEST, Handover, Outcome, PolicyService
 from .systemd import notify
 from .webhook import Webhook, WebhookPayload
 
@@ -155,7 +155,7 @@ class PolicyServer:
             except asyncio.LimitOverrunError:
                 # Far larger than anything Postfix sends: never let it pass as DUNNO
                 self.logger.warning('Request exceeds %d bytes, answering and closing', MAX_REQUEST_SIZE)
-                writer.write(format_response(INVALID_ACTION))
+                writer.write(format_response(INVALID_REQUEST.action, INVALID_REQUEST.text))
                 async with asyncio.timeout(WRITE_TIMEOUT):
                     await writer.drain()
                 return
@@ -166,7 +166,7 @@ class PolicyServer:
             self._connections[task] = True
             try:
                 outcome = await self._process(data)
-                writer.write(format_response(outcome.action))
+                writer.write(format_response(outcome.action, outcome.text))
                 async with asyncio.timeout(WRITE_TIMEOUT):
                     await writer.drain()
             finally:
@@ -216,12 +216,13 @@ class PolicyServer:
         """Worker thread. The webhook starts here, once the message is stored (Postfix may have its answer already):
         a receiver that looks the message up finds it."""
         outcome = self.service.decide(request, handover)
-        if outcome.notify is not None:
-            self._notify(outcome.notify)
+        for payload in outcome.notify:
+            self._notify(payload)
         return outcome
 
     def _notify(self, payload: WebhookPayload) -> None:
-        # At most once per sender and period. A daemon thread: a shutdown waits WEBHOOK_SHUTDOWN_GRACE at most.
+        # Per sender, a reached quota at most once per period and many networks at most once in 24 hours. A daemon
+        # thread: a shutdown waits WEBHOOK_SHUTDOWN_GRACE at most.
         if self.webhook is not None and self._stopped:
             with queue_id_context(payload.msgid):
                 self.logger.error('Webhook call skipped: the daemon has stopped')

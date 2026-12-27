@@ -5,17 +5,15 @@ import socket
 import tempfile
 import threading
 from collections.abc import Callable, Iterator
+from datetime import datetime
 from pathlib import Path
 
 import pytest
 
 from policyd_rate_guard.config import Settings
 from policyd_rate_guard.log import LOGGER_NAME, ContextFilter, configure_logging, queue_id_context
-from policyd_rate_guard.protocol import parse_request
 from policyd_rate_guard.ratelimit import Decision, MessageRecord
 from policyd_rate_guard.service import PolicyService
-
-from .helpers import postfix_request
 
 
 @pytest.fixture
@@ -39,12 +37,12 @@ def test_log_line_format_is_unchanged(tmp_path: Path, make_settings: Callable[..
     settings = make_settings(log_file=log_file, log_level='INFO')
     logger = configure_logging(settings)
     service = PolicyService(settings, db=None, logger=logger)
-    request = parse_request(postfix_request('user@example.com', recipient_count=2, queue_id='4XyZ1abc2'))
     record = MessageRecord('4XyZ1abc2', 'user@example.com', 2, 'from@example.com', 'rcpt@example.org',
-                           '192.0.2.10', 'client.example.net', None)  # fmt: skip
+                           '192.0.2.10', 'client.example.net', 'client.example.net', 'PLAIN',
+                           datetime.now())  # fmt: skip
     decision = Decision(1, 1000, 1000, 3, 7, blocked=False, was_blocked=False)
     with queue_id_context('4XyZ1abc2'):
-        service._log_decision(request, record, decision)
+        service._log_decision(record, decision)
 
     line = log_file.read_text().splitlines()[-1]
     fields = line.split()
@@ -63,10 +61,9 @@ def test_blocked_and_crossing_lines(tmp_path: Path, make_settings: Callable[...,
     log_file = tmp_path / 'policyd.log'
     settings = make_settings(log_file=log_file)
     service = PolicyService(settings, db=None, logger=configure_logging(settings))
-    request = parse_request(postfix_request('user@example.com'))
-    record = MessageRecord('Q1', 'user@example.com', 1, None, None, None, None, None)
-    service._log_decision(request, record, Decision(1, 5, 5, 6, 6, blocked=True, was_blocked=False))
-    service._log_decision(request, record, Decision(1, 5, 5, 7, 7, blocked=True, was_blocked=True))
+    record = MessageRecord('Q1', 'user@example.com', 1, None, None, None, None, None, None, datetime.now())
+    service._log_decision(record, Decision(1, 5, 5, 6, 6, blocked=True, was_blocked=False), 'QUOTA_LIMIT_REACHED')
+    service._log_decision(record, Decision(1, 5, 5, 7, 7, blocked=True, was_blocked=True))
     lines = log_file.read_text().splitlines()
     assert 'WARNING Message BLOCKED: sender=user@example.com' in lines[0]
     assert lines[1].endswith('status=BLOCKED (QUOTA_LIMIT_REACHED)')

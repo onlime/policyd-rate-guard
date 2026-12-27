@@ -3,28 +3,38 @@
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 
 from .config import Settings
 from .db import Database
 from .log import queue_id_context
-from .protocol import COUNTING_STATES, POSTFIX_STATES, PolicyRequest, sanitize
-from .ratelimit import SENDER_MAX, Decision, MessageRecord, count_message, store_message
-from .webhook import WebhookPayload
+from .protocol import COUNTING_STATES, POSTFIX_STATES, Action, PolicyRequest, sanitize
+from .ratelimit import (
+    SENDER_MAX,
+    Activity,
+    Decision,
+    MessageRecord,
+    claim_alert,
+    count_message,
+    recent_activity,
+    store_message,
+)
+from .webhook import Event, WebhookPayload
 
-DUNNO = 'DUNNO'
-OK = 'OK'
-# Answer for requests that are applicable but carry invalid data. Postfix never sends such values, so they come
-# from something else talking to the socket: never let them pass as DUNNO.
-INVALID_ACTION = 'DEFER_IF_PERMIT Invalid policy request'
 MAX_RECIPIENT_COUNT = 1_000_000
 
 
 @dataclass(frozen=True, slots=True)
 class Outcome:
-    action: str
-    notify: WebhookPayload | None = None
+    action: Action
+    text: str = ''  # for the client, with DEFER_IF_PERMIT
+    notify: tuple[WebhookPayload, ...] = ()  # only in the result of ``decide()``, not handed over with the decision
+
+
+# For requests that are applicable but carry invalid data. Postfix never sends such values, so they come from something
+# else talking to the socket: never let them pass as DUNNO.
+INVALID_REQUEST = Outcome(Action.DEFER_IF_PERMIT, 'Invalid policy request')
 
 
 class Handover:
@@ -49,7 +59,7 @@ class Handover:
             return self.outcome
 
     def hand_over(self, outcome: Outcome) -> bool:
-        """Worker, right after counting: False if the event loop has answered FAIL_ACTION already."""
+        """Worker, right after counting: False if it took too long and the event loop has sent FAIL_ACTION already."""
         with self._lock:
             if self.abandoned:
                 return False
@@ -64,7 +74,6 @@ class PolicyService:
         self.settings = settings
         self.db = db
         self.logger = logger
-        self.blocked_action = f'DEFER_IF_PERMIT {settings.action_text_blocked}'
         self._warned_states: set[str] = set()
 
     def precheck(self, request: PolicyRequest) -> Outcome | None:
@@ -77,7 +86,7 @@ class PolicyService:
                 return Outcome(self.settings.fail_action)
 
     def decide(self, request: PolicyRequest, handover: Handover | None = None) -> Outcome:
-        """Count the message and decide (blocking DB access, runs in a worker thread)."""
+        """Add the message to the sender's counters and decide (blocking DB access, runs in a worker thread)."""
         with queue_id_context(request.queue_id):
             if handover is not None and handover.abandoned:
                 self.logger.warning('Already answered %s, not counting', self.settings.fail_action)
@@ -95,20 +104,20 @@ class PolicyService:
     def _precheck(self, request: PolicyRequest) -> Outcome | None:
         if request.request_type != 'smtpd_access_policy':
             self.logger.warning('Ignoring request of type %s', sanitize(request.request_type, 64))
-            return Outcome(DUNNO)
+            return Outcome(Action.DUNNO)
 
         sender = request.sasl_username
         if not sender:
             # e.g. incoming mail on port 25
             self.logger.debug('sasl_username is empty, accepting message and reply with DUNNO')
-            return Outcome(DUNNO)
+            return Outcome(Action.DUNNO)
 
         state = request.protocol_state or ''
         if state not in COUNTING_STATES:
             if state not in POSTFIX_STATES:
                 # not from Postfix: never let it pass as DUNNO (and don't remember arbitrary values)
                 self.logger.warning('Invalid request: protocol_state=%s', sanitize(state, 32))
-                return Outcome(INVALID_ACTION)
+                return INVALID_REQUEST
             if state not in self._warned_states:
                 self._warned_states.add(state)
                 # every authenticated mail passes uncounted: an ERROR, which Zabbix alerts on
@@ -117,7 +126,7 @@ class PolicyService:
                     '(or smtpd_end_of_data_restrictions)',
                     state,
                 )
-            return Outcome(DUNNO)
+            return Outcome(Action.DUNNO)
 
         rcpt_count = request.recipient_count(MAX_RECIPIENT_COUNT)
         if rcpt_count is None or len(sender) > SENDER_MAX:
@@ -126,10 +135,15 @@ class PolicyService:
                 sanitize(sender, 300),
                 sanitize(request.get('recipient_count'), 32),
             )
-            return Outcome(INVALID_ACTION)
+            return INVALID_REQUEST
         return None
 
     def _decide(self, request: PolicyRequest, handover: Handover | None) -> Outcome:
+        """Add the message and its recipients to the sender's counters, and block it if they exceed the quota.
+
+        Postfix gets its answer right after that. Then the message is stored and logged, and the outcome says which
+        webhooks to call (reached quota, many networks).
+        """
         sender = request.sasl_username
         rcpt_count = request.recipient_count(MAX_RECIPIENT_COUNT)
         if sender is None or rcpt_count is None:  # pragma: no cover (rejected by _precheck)
@@ -143,45 +157,69 @@ class PolicyService:
             to_addr=request.get('recipient'),
             client_address=request.get('client_address'),
             client_name=request.get('client_name'),
+            helo=request.get('helo_name'),
+            sasl_method=request.get('sasl_method'),
             created_at=datetime.now().astimezone(),
         )
 
+        threshold = self.settings.networks_alert_threshold  # 0: off
+        activity: Activity | None = None
+        many_networks = False
         with self.db.connection() as conn:
             decision = count_message(conn, sender, rcpt_count, self.settings.quota)
-            # The decision stands, whatever happens from here on
+            quota_reached = decision.crossed
+            # Postfix gets this answer now, and nothing below can change it
             if decision.blocked:
-                notify = self._payload(record, decision) if decision.crossed and self.settings.webhook.enabled else None
-                outcome = Outcome(self.blocked_action, notify)
+                outcome = Outcome(Action.DEFER_IF_PERMIT, self.settings.action_text_blocked)
             else:
-                outcome = Outcome(OK)
-            answered = handover is None or handover.hand_over(outcome)
-            # Too late: Postfix got FAIL_ACTION (the server logged it). Record that answer; the webhook still fires.
-            given = decision if answered else replace(decision, blocked=self.settings.fail_action != DUNNO)
+                outcome = Outcome(Action.OK)
+            timed_out = handover is not None and not handover.hand_over(outcome)
+            if timed_out:
+                # Too late, the server has sent FAIL_ACTION instead: store and log the message accordingly
+                decision = replace(decision, blocked=self.settings.fail_action != Action.DUNNO)
             try:
-                store_message(conn, given, record)
+                store_message(conn, decision, record)
+                if quota_reached or threshold:
+                    activity = recent_activity(conn, decision.ratelimit_id)
+                    if threshold and activity.networks_24h >= threshold:
+                        many_networks = claim_alert(conn, decision.ratelimit_id)
             except Exception:
-                if answered:
-                    self.logger.exception('Failed to store message')
-                else:  # the event loop logged this request's timeout at ERROR already
-                    self.logger.warning('Failed to store message', exc_info=True)
+                # One ERROR per message: the server has already logged the timeout
+                level = logging.WARNING if timed_out else logging.ERROR
+                self.logger.log(level, "Failed to store message or to read the sender's last 24 hours", exc_info=True)
 
-        self._log_decision(request, record, given, None if answered else 'DECIDE_TIMEOUT')
+        reasons: list[str] = []  # in the log line
+        events: list[Event] = []  # one webhook call each
+        if timed_out:
+            reasons.append('DECIDE_TIMEOUT')
+        if quota_reached:
+            reasons.append('QUOTA_LIMIT_REACHED')
+            events.append(Event.QUOTA_REACHED)
+        if many_networks:
+            reasons.append('MANY_NETWORKS')
+            events.append(Event.MANY_NETWORKS)
+
+        self._log_decision(record, decision, ', '.join(reasons), activity if events else None)
+        if self.settings.webhook.enabled:
+            payloads = tuple(self._payload(record, decision, event, activity) for event in events)
+            outcome = replace(outcome, notify=payloads)
         return outcome
 
     def _log_decision(
-        self, request: PolicyRequest, record: MessageRecord, decision: Decision, reason: str | None = None
+        self, record: MessageRecord, decision: Decision, reason: str = '', activity: Activity | None = None
     ) -> None:
         # Detailed log line, format kept from 0.x (parsed by operations scripts):
         # client=unknown[8.8.8.8], helo=myCLIENTPC, sasl_method=PLAIN, sasl_username=test@example.com, from=…,
         # to=…, recipient_count=1, curr_count=2/1000, status=ACCEPTED
+        # With the sender's last 24 hours before the status if there is something to report
+        last_24h = ''.join(f'{key}={value}, ' for key, value in asdict(activity).items()) if activity else ''
         line = (
             f'client={sanitize(record.client_name)}[{sanitize(record.client_address)}], '
-            f'helo={sanitize(request.get("helo_name"))}, sasl_method={sanitize(request.get("sasl_method"))}, '
+            f'helo={sanitize(record.helo)}, sasl_method={sanitize(record.sasl_method)}, '
             f'sasl_username={sanitize(record.sender)}, from={sanitize(record.from_addr)}, '
             f'to={sanitize(record.to_addr)}, recipient_count={record.rcpt_count}, '
-            f'curr_count={decision.rcpt_counter}/{decision.quota}, '
-            f'status={"BLOCKED" if decision.blocked else "ACCEPTED"}'
-            f'{f" ({reason})" if reason else " (QUOTA_LIMIT_REACHED)" if decision.crossed else ""}'
+            f'curr_count={decision.rcpt_counter}/{decision.quota}, {last_24h}'
+            f'status={"BLOCKED" if decision.blocked else "ACCEPTED"}{f" ({reason})" if reason else ""}'
         )
         if decision.blocked:
             self.logger.warning(
@@ -194,10 +232,10 @@ class PolicyService:
             )
             self.logger.warning('%s', line)
         else:
-            self.logger.info('%s', line)
+            self.logger.log(logging.WARNING if activity else logging.INFO, '%s', line)
 
     @staticmethod
-    def _payload(record: MessageRecord, decision: Decision) -> WebhookPayload:
+    def _payload(record: MessageRecord, decision: Decision, event: Event, activity: Activity | None) -> WebhookPayload:
         return WebhookPayload(
             msgid=record.queue_id,
             sender=record.sender,
@@ -210,4 +248,6 @@ class PolicyService:
             quota=decision.quota,
             quota_reset=decision.quota_reset,
             used=decision.rcpt_counter,
+            event=event,
+            **(asdict(activity) if activity else {}),
         )

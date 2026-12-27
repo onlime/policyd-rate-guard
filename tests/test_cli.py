@@ -18,7 +18,7 @@ from policyd_rate_guard.config import DbSettings
 from .helpers import postfix_request
 
 ENV_KEYS = {'POLICYD_ENV_FILE', 'LISTEN_FDS', 'LISTEN_PID', 'NOTIFY_SOCKET', 'QUOTA', 'SOCKET', 'SYSLOG',
-            'FAIL_ACTION', 'ACTION_TEXT_BLOCKED', 'MESSAGE_RETENTION'}  # fmt: skip
+            'FAIL_ACTION', 'ACTION_TEXT_BLOCKED', 'MESSAGE_RETENTION', 'NETWORKS_ALERT_THRESHOLD'}  # fmt: skip
 ENV_PREFIXES = ('DB_', 'LOG_', 'WEBHOOK_', 'SENTRY_')
 
 

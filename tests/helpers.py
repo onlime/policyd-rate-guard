@@ -15,6 +15,7 @@ def postfix_request(
     helo_name: str = 'client.example.net',
     client_name: str = 'client.example.net',
     client_address: str = '192.0.2.10',
+    sasl_method: str = 'PLAIN',
     request: str = 'smtpd_access_policy',
 ) -> bytes:
     """A request in Postfix's attribute order (sasl_username comes after the client-controlled values)."""
@@ -31,7 +32,7 @@ def postfix_request(
         ('client_name', client_name),
         ('reverse_client_name', client_name),
         ('instance', '1a2b.3c4d.5e6f.0'),
-        ('sasl_method', 'PLAIN' if sasl_username else ''),
+        ('sasl_method', sasl_method if sasl_username else ''),
         ('sasl_username', sasl_username or ''),
         ('sasl_sender', ''),
         ('size', '1234'),

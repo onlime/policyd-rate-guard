@@ -6,7 +6,17 @@ push a request into an error path.
 """
 
 from dataclasses import dataclass
+from enum import StrEnum
 from types import MappingProxyType
+
+
+class Action(StrEnum):
+    """The answers this daemon gives to Postfix, see https://www.postfix.org/access.5.html for all."""
+
+    OK = 'OK'  # counted and within the quota: accepted, the restrictions after this one are skipped
+    DUNNO = 'DUNNO'  # nothing to say (not counted, or FAIL_ACTION): Postfix carries on with its next restriction
+    DEFER_IF_PERMIT = 'DEFER_IF_PERMIT'  # temporary error with a text, unless another restriction rejects the message
+
 
 # Protocol states in which the recipient count is final (smtpd_data_restrictions, smtpd_end_of_data_restrictions).
 # BDAT (CHUNKING) is reported as DATA, see https://www.postfix.org/BDAT_README.html
@@ -77,7 +87,7 @@ def parse_request(data: bytes) -> PolicyRequest:
     return PolicyRequest(MappingProxyType(attributes))
 
 
-def format_response(action: str) -> bytes:
-    """Encode a reply; the action text is forced onto one line."""
-    single_line = ' '.join(action.split())
+def format_response(action: Action, text: str = '') -> bytes:
+    """Encode a reply. Splitting and joining forces the text onto one line, and leaves no space if there is none."""
+    single_line = ' '.join(f'{action} {text}'.split())
     return f'action={single_line}\n\n'.encode()

@@ -9,6 +9,7 @@ import logging
 import os
 import uuid
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -63,24 +64,33 @@ def _server_kwargs(url: str) -> dict[str, Any]:
     }
 
 
-@pytest.fixture(scope='session')
-def db_settings() -> Iterator[DbSettings]:
+def apply_migrations(settings: DbSettings, before: str | None = None) -> None:
+    """Apply the pending yoyo migrations to a database of ``fresh_database()``.
+
+    With ``before``, only those with a lower id: test_migrations.py starts with the schema of the previous release that
+    way, and applies the new ones in a second call, like an upgrade.
+    """
+    from yoyo import get_backend, read_migrations
+
+    backend = get_backend(f'{os.environ["TEST_DATABASE_URL"].rstrip("/")}/{settings.database}')
+    migrations = read_migrations(str(MIGRATIONS)).filter(lambda m: before is None or m.id < before)
+    with backend.lock():
+        backend.apply_migrations(backend.to_apply(migrations))
+    backend.connection.close()
+
+
+@contextmanager
+def fresh_database() -> Iterator[DbSettings]:
+    """An empty database on the server of TEST_DATABASE_URL, without any tables, dropped at the end."""
     url = os.environ.get('TEST_DATABASE_URL')
     if not url:
         pytest.skip('TEST_DATABASE_URL not set')
-    from yoyo import get_backend, read_migrations
-
     server = _server_kwargs(url)
     name = f'prg_test_{uuid.uuid4().hex[:12]}'
     admin = pymysql.connect(**server, autocommit=True)
     try:
         with admin.cursor() as cursor:
             cursor.execute(f'CREATE DATABASE `{name}` CHARACTER SET utf8mb4')
-        backend = get_backend(f'{url.rstrip("/")}/{name}')
-        migrations = read_migrations(str(MIGRATIONS))
-        with backend.lock():
-            backend.apply_migrations(backend.to_apply(migrations))
-        backend.connection.close()
         yield DbSettings(
             host=server['host'],
             port=server['port'],
@@ -93,6 +103,14 @@ def db_settings() -> Iterator[DbSettings]:
         with admin.cursor() as cursor:
             cursor.execute(f'DROP DATABASE IF EXISTS `{name}`')
         admin.close()
+
+
+@pytest.fixture(scope='session')
+def db_settings() -> Iterator[DbSettings]:
+    """The database most tests share, with all migrations applied."""
+    with fresh_database() as settings:
+        apply_migrations(settings)
+        yield settings
 
 
 @pytest.fixture

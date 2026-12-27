@@ -11,11 +11,11 @@ from base64 import b64decode
 from collections.abc import Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
-from typing import Literal
 
 from dotenv import dotenv_values
 from sentry_sdk.utils import BadDsn, Dsn
 
+from .protocol import Action
 from .webhook import WebhookPayload
 
 DEFAULT_ENV_FILE = Path('/etc/policyd-rate-guard/policyd-rate-guard.env')
@@ -25,7 +25,7 @@ WEBHOOK_PLACEHOLDERS = frozenset(f.name for f in fields(WebhookPayload))
 
 _TRUE = frozenset({'y', 'yes', 't', 'true', 'on', '1'})
 _FALSE = frozenset({'n', 'no', 'f', 'false', 'off', '0'})
-_ACTIONS = ('DUNNO', 'DEFER_IF_PERMIT')
+_FAIL_ACTIONS = (Action.DUNNO, Action.DEFER_IF_PERMIT)
 _LOG_LEVELS = ('DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL')
 
 
@@ -66,7 +66,8 @@ class Settings:
     webhook: WebhookSettings = field(default_factory=WebhookSettings)
     quota: int = 1000
     action_text_blocked: str = 'Rate limit reached, retry later'
-    fail_action: Literal['DUNNO', 'DEFER_IF_PERMIT'] = 'DUNNO'
+    fail_action: Action = Action.DUNNO
+    networks_alert_threshold: int = 0
     listen: TcpAddress = field(default_factory=lambda: TcpAddress('127.0.0.1', 10033))
     log_level: str = 'INFO'
     log_file: Path | None = None
@@ -215,10 +216,10 @@ def settings_from_mapping(values: Mapping[str, str | None]) -> Settings:
     if webhook.enabled and not r.flag('WEBHOOK_USE_JWT', True):
         errors.append('WEBHOOK_USE_JWT: the simple token was removed in 1.0, the webhook always sends a JWT')
 
-    fail_action = r.text('FAIL_ACTION', 'DUNNO').upper()
-    if fail_action not in _ACTIONS:
-        errors.append(f'FAIL_ACTION: must be one of {", ".join(_ACTIONS)}, got {fail_action!r}')
-        fail_action = 'DUNNO'
+    fail_action = r.text('FAIL_ACTION', Action.DUNNO).upper()
+    if fail_action not in _FAIL_ACTIONS:
+        errors.append(f'FAIL_ACTION: must be one of {", ".join(_FAIL_ACTIONS)}, got {fail_action!r}')
+        fail_action = Action.DUNNO
 
     action_text = r.text('ACTION_TEXT_BLOCKED', 'Rate limit reached, retry later')
     if any(ch in action_text for ch in '\r\n\0'):
@@ -249,7 +250,8 @@ def settings_from_mapping(values: Mapping[str, str | None]) -> Settings:
         webhook=webhook,
         quota=r.integer('QUOTA', 1000, 0, 4294967295),  # int unsigned columns
         action_text_blocked=action_text,
-        fail_action='DEFER_IF_PERMIT' if fail_action == 'DEFER_IF_PERMIT' else 'DUNNO',
+        fail_action=Action(fail_action),
+        networks_alert_threshold=r.integer('NETWORKS_ALERT_THRESHOLD', 0),
         listen=listen,
         log_level=log_level,
         log_file=Path(log_file) if log_file else None,

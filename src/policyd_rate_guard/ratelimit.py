@@ -1,14 +1,15 @@
-"""Atomic rate limit counting and message storage.
+"""Atomic rate limit counting, message storage and what a sender did in the last 24 hours.
 
 0.x read the counters, added in Python and wrote absolute values back, so parallel requests lost updates, the
 first two mails of a new sender ran into a duplicate-key error (answered with DUNNO), and a stale ``quota`` was
 written back over changes made meanwhile (e.g. by Airpane). Here a single upsert increments the counters in
 place and holds the row lock until commit; the daemon never writes ``quota``.
 
-Only portable SQL is used (no ``VALUES()``/row alias), so it runs on MySQL 8.4/9.x and MariaDB. The schema is
-unchanged from 0.x, other tools read and write the ``ratelimits`` table directly.
+Only portable SQL is used (no ``VALUES()``/row alias), so it runs on MySQL 8.4/9.x and MariaDB. Other tools read
+and write the ``ratelimits`` table directly.
 """
 
+import ipaddress
 import random
 import time
 from dataclasses import dataclass
@@ -34,9 +35,26 @@ FROM `ratelimits` WHERE `sender` = %(sender)s FOR UPDATE
 
 INSERT_MESSAGE_SQL = """
 INSERT INTO `messages` (`ratelimit_id`, `msgid`, `sender`, `rcpt_count`, `blocked`, `from_addr`, `to_addr`,
-    `client_address`, `client_name`)
+    `client_address`, `client_name`, `helo`, `sasl_method`)
 VALUES (%(ratelimit_id)s, %(msgid)s, %(sender)s, %(rcpt_count)s, %(blocked)s, %(from_addr)s, %(to_addr)s,
-    %(client_address)s, %(client_name)s)
+    %(client_address)s, %(client_name)s, %(helo)s, %(sasl_method)s)
+"""
+
+# What a sender did in the last 24 hours. Not in the current period: the counters are reset at midnight, and a report
+# shortly afterwards would only show the first few messages. The hint keeps the optimizer from reading all messages of
+# the sender (up to MESSAGE_RETENTION days), and makes `check` fail without the index.
+ACTIVITY_SQL = """
+SELECT `client_address`, COUNT(*) AS `messages`, SUM(`blocked`) AS `blocked`
+FROM `messages` FORCE INDEX (`messages_ratelimit_id_created_at_index`)
+WHERE `ratelimit_id` = %(ratelimit_id)s AND `created_at` >= DATE_SUB(NOW(), INTERVAL 24 HOUR)
+GROUP BY `client_address`
+"""
+
+# At most one alert on many networks per sender in 24 hours, also with parallel messages (row lock) and after a restart
+CLAIM_ALERT_SQL = """
+UPDATE `ratelimits` SET `networks_alerted_at` = NOW()
+WHERE `id` = %(ratelimit_id)s
+    AND (`networks_alerted_at` IS NULL OR `networks_alerted_at` <= DATE_SUB(NOW(), INTERVAL 24 HOUR))
 """
 
 # Counters and (unless locked) quotas are reset in one statement; `updated_at` is kept.
@@ -67,6 +85,8 @@ ADDR_MAX = 255
 TEXT_ADDR_MAX = 1024
 CLIENT_ADDRESS_MAX = 45
 CLIENT_NAME_MAX = 255
+HELO_MAX = 255
+SASL_METHOD_MAX = 32
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,7 +114,19 @@ class MessageRecord:
     to_addr: str | None
     client_address: str | None
     client_name: str | None
+    helo: str | None
+    sasl_method: str | None
     created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
+class Activity:
+    """What a sender did in the last 24 hours. Named like in the log and in ``WebhookPayload``."""
+
+    messages_24h: int
+    blocked_24h: int
+    client_ips_24h: int
+    networks_24h: int
 
 
 def is_over_quota(msg_counter: int, rcpt_counter: int, quota: int) -> bool:
@@ -158,6 +190,8 @@ def store_message(conn: Connection, decision: Decision, record: MessageRecord) -
                 'to_addr': clamp(record.to_addr, TEXT_ADDR_MAX),
                 'client_address': clamp(record.client_address, CLIENT_ADDRESS_MAX),
                 'client_name': clamp(record.client_name, CLIENT_NAME_MAX),
+                'helo': clamp(record.helo, HELO_MAX),
+                'sasl_method': clamp(record.sasl_method, SASL_METHOD_MAX),
             },
         )
         conn.commit()
@@ -166,6 +200,45 @@ def store_message(conn: Connection, decision: Decision, record: MessageRecord) -
         raise
     finally:
         cursor.close()
+
+
+def network(address: str | None) -> str | None:
+    """The IPv4 /16 or IPv6 /32 of an address, None if it isn't one (e.g. "unknown")."""
+    try:
+        prefix = 32 if ipaddress.ip_address(address or '').version == 6 else 16
+    except ValueError:
+        return None
+    return str(ipaddress.ip_network(f'{address}/{prefix}', strict=False))
+
+
+def recent_activity(conn: Connection, ratelimit_id: int) -> Activity:
+    conn.begin()
+    cursor = conn.cursor()
+    try:
+        cursor.execute(ACTIVITY_SQL, {'ratelimit_id': ratelimit_id})
+        rows = cursor.fetchall()
+        conn.commit()
+    finally:
+        cursor.close()
+    networks = [network(row['client_address']) for row in rows]  # one row per address
+    return Activity(
+        messages_24h=sum(int(row['messages']) for row in rows),
+        blocked_24h=sum(int(row['blocked']) for row in rows),
+        client_ips_24h=sum(name is not None for name in networks),
+        networks_24h=len(set(networks) - {None}),
+    )
+
+
+def claim_alert(conn: Connection, ratelimit_id: int) -> bool:
+    """False if many networks were reported for the sender in the last 24 hours already."""
+    conn.begin()
+    cursor = conn.cursor()
+    try:
+        claimed = cursor.execute(CLAIM_ALERT_SQL, {'ratelimit_id': ratelimit_id})
+        conn.commit()
+    finally:
+        cursor.close()
+    return claimed == 1
 
 
 def reset_counters(db: Database) -> int:
@@ -214,10 +287,16 @@ def check_writes(db: Database, default_quota: int) -> None:
             cursor.execute(COUNT_SQL, params)
             cursor.execute(SELECT_SQL, params)
             row = cursor.fetchone()
+            ratelimit_id = int(row['id']) if row else 0
             cursor.execute(INSERT_MESSAGE_SQL, {
-                'ratelimit_id': row['id'] if row else 0, 'msgid': None, 'sender': CHECK_SENDER, 'rcpt_count': 1,
+                'ratelimit_id': ratelimit_id, 'msgid': None, 'sender': CHECK_SENDER, 'rcpt_count': 1,
                 'blocked': False, 'from_addr': None, 'to_addr': None, 'client_address': None, 'client_name': None,
+                'helo': None, 'sasl_method': None,
             })  # fmt: skip
+            # the reports, also with the alert turned off
+            cursor.execute(ACTIVITY_SQL, {'ratelimit_id': ratelimit_id})
+            cursor.fetchall()
+            cursor.execute(CLAIM_ALERT_SQL, {'ratelimit_id': ratelimit_id})
             cursor.execute(CHECK_DELETE_SQL)
             # the cleanup's statements (e.g. the purge needs the index on created_at)
             cursor.execute(RESET_SQL + 'WHERE `sender` = %(sender)s', params)

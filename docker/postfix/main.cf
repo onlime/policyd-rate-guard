@@ -6,6 +6,8 @@ mydestination =
 inet_interfaces = all
 inet_protocols = ipv4
 mynetworks = 127.0.0.0/8
+# Only for the tests: XCLIENT lets them send from any client address
+smtpd_authorized_xclient_hosts = 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
 maillog_file = /dev/stdout
 smtputf8_enable = yes
 

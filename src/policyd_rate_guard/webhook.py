@@ -1,4 +1,4 @@
-"""Webhook notification when a sender reaches the quota (once per period).
+"""Webhook notification when a sender reaches the quota (once per period), or sends from many networks.
 
 It runs after the reply has been sent to Postfix, in its own thread, with timeouts: a slow or failing webhook can
 neither delay the policy decision nor turn a block into DUNNO.
@@ -8,6 +8,7 @@ import logging
 from base64 import b64decode
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from enum import StrEnum
 from typing import TYPE_CHECKING
 from urllib.parse import quote
 
@@ -26,6 +27,13 @@ TIMEOUT = (3.0, 10.0)  # connect, read (seconds)
 MAX_LOGGED_BODY = 200
 
 
+class Event(StrEnum):
+    """Why the webhook is called."""
+
+    QUOTA_REACHED = 'quota_reached'
+    MANY_NETWORKS = 'many_networks'
+
+
 @dataclass(frozen=True, slots=True)
 class WebhookPayload:
     msgid: str | None
@@ -39,6 +47,12 @@ class WebhookPayload:
     quota: int
     quota_reset: int
     used: int
+    event: Event = Event.QUOTA_REACHED
+    # The sender's last 24 hours, None if they couldn't be read
+    messages_24h: int | None = None
+    blocked_24h: int | None = None
+    client_ips_24h: int | None = None
+    networks_24h: int | None = None
 
 
 class Webhook:

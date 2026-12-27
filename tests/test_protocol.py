@@ -1,6 +1,6 @@
 import pytest
 
-from policyd_rate_guard.protocol import clamp, format_response, parse_request, sanitize
+from policyd_rate_guard.protocol import Action, clamp, format_response, parse_request, sanitize
 
 from .helpers import postfix_request
 
@@ -42,8 +42,11 @@ def test_recipient_count_validation() -> None:
 
 
 def test_format_response() -> None:
-    assert format_response('OK') == b'action=OK\n\n'
-    assert format_response('DEFER_IF_PERMIT Rate limit\nreached') == b'action=DEFER_IF_PERMIT Rate limit reached\n\n'
+    assert format_response(Action.OK) == b'action=OK\n\n'
+    assert (
+        format_response(Action.DEFER_IF_PERMIT, 'Rate limit\nreached')
+        == b'action=DEFER_IF_PERMIT Rate limit reached\n\n'
+    )
 
 
 def test_sanitize_and_clamp() -> None:
@@ -63,10 +66,10 @@ def test_parser_never_raises(data: bytes) -> None:
     request.recipient_count(1_000_000)
 
 
-@pytest.mark.parametrize('action', ['OK', '', 'DEFER_IF_PERMIT a\nb', 'x\r\n\r\naction=OK', '\x00'])
-def test_response_is_always_one_line(action: str) -> None:
-    response = format_response(action)
-    assert response.startswith(b'action=')
+@pytest.mark.parametrize('text', ['', 'a\nb', 'x\r\n\r\naction=OK', '\x00'])
+def test_response_is_always_one_line(text: str) -> None:
+    response = format_response(Action.DEFER_IF_PERMIT, text)
+    assert response.startswith(b'action=DEFER_IF_PERMIT')
     assert response.endswith(b'\n\n')
     assert response.count(b'\n') == 2
 

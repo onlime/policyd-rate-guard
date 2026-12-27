@@ -26,13 +26,14 @@ But let me name some features that make it stand out from other solutions:
 - Set your own **time period (usually 24hrs)** by resetting the counters via the systemd cleanup timer (or a cronjob).
 - Continues to raise counters (`msg_counter`, `rcpt_counter`) even in over quota state, so you know if a sender keeps retrying/spamming.
 - Keeps **totals** of all messages/recipients sent for each sender.
-- Stores **detailed information for all sent messages** (`msgid, sender, rcpt_count, blocked, from_addr, to_addr, client ip and hostname`) in the `messages` table, purged after `MESSAGE_RETENTION` days.
+- Stores **detailed information for all sent messages** (`msgid, sender, rcpt_count, blocked, from_addr, to_addr, client ip and hostname, helo, sasl_method`) in the `messages` table, purged after `MESSAGE_RETENTION` days.
+- **Reports abuse:** when a sender reaches the quota, the log and the webhook show what it did in the last 24 hours (messages, blocked messages, client IPs, networks). Optionally, get an alert as soon as a sender sends from many different networks, usually a stolen password used by a botnet, also far below the quota (`NETWORKS_ALERT_THRESHOLD`).
 - **Logs detailed message information** to a file, the journal and/or syslog (`LOG_MAIL` facility, so the logs end up in `mail.log`).
 - **Maximum failure safety:** if the daemon or the database is unavailable, Postfix carries on (`default_action=DUNNO`, `FAIL_ACTION=DUNNO`), so mail is never rejected because of PolicydRateGuard. Malformed requests are answered `DEFER_IF_PERMIT`, never `DUNNO`; to keep other local users away from the daemon, use a unix socket (see below).
 - **Block action message** `"Rate limit reached, retry later"` can be configured.
 - Lots of configuration params via a simple `.env` file, all validated at startup.
 - **Secure setup:** a dedicated unprivileged system user, systemd sandboxing and socket activation, no secrets in error reports.
-- **Supports external API webhooks**, authenticated with a JWT. The webhook is triggered when a sender reaches the quota for the first time in a period, so you can send out notifications through your own or any 3rd-party app.
+- **Supports external API webhooks**, authenticated with a JWT. The webhook is triggered when a sender reaches the quota for the first time in a period (or sends from many networks), so you can send out notifications through your own or any 3rd-party app.
 - **Sentry** integration for exception reporting.
 - A super slick minimal codebase with **only a few dependencies** ([PyMySQL](https://pypi.org/project/pymysql/), [DBUtils](https://webwareforpython.github.io/DBUtils/), [python-dotenv](https://pypi.org/project/python-dotenv/), [yoyo-migrations](https://pypi.org/project/yoyo-migrations/), plus requests, PyJWT and sentry-sdk), installed with plain `pip` in a virtual environment. PyMySQL is a pure-Python MySQL client library, so you won't have any trouble on future major system upgrades.
 - Provides an Ansible Galaxy role [`onlime.policyd_rate_guard`](https://galaxy.ansible.com/onlime/policyd_rate_guard) for easy installation on a Debian mailserver.
@@ -68,7 +69,7 @@ PolicydRateGuard ships its recommended production setup in `deployment/`: a syst
 1. Database and users: one for the daemon (data only), one for the migrations (schema changes):
 
    ```sql
-   CREATE DATABASE `policyd-rate-guard`;
+   CREATE DATABASE `policyd-rate-guard` CHARACTER SET utf8mb4;
    CREATE USER `policyd`@localhost IDENTIFIED BY '…';
    GRANT SELECT, INSERT, UPDATE, DELETE ON `policyd-rate-guard`.* TO `policyd`@localhost;
    CREATE USER `policyd-rate-guard`@localhost IDENTIFIED BY '…';
@@ -80,7 +81,7 @@ PolicydRateGuard ships its recommended production setup in `deployment/`: a syst
    ```bash
    $ apt install git python3-venv
    $ useradd --system --no-create-home --shell /usr/sbin/nologin policyd-rate-guard
-   $ git clone --branch v1.0.0 https://github.com/onlime/policyd-rate-guard.git /opt/policyd-rate-guard
+   $ git clone --branch v1.1.0 https://github.com/onlime/policyd-rate-guard.git /opt/policyd-rate-guard
    $ cd /opt/policyd-rate-guard
    $ python3 -m venv venv
    $ venv/bin/pip install --only-binary=:all: .
@@ -133,24 +134,15 @@ smtpd_data_restrictions =
 $ systemctl reload postfix
 ```
 
-> [!NOTE]
-> Postfix sends the recipient address to the policy service only for messages with exactly one recipient. For messages with several recipients, `to_addr` stays empty; `Cc` and `Bcc` are never available to a policy service.
+### What can't be logged: Cc, Bcc, subject and several recipients
 
-### Upgrading from 0.7.x
+A policy service only gets what is part of [Postfix's policy protocol](https://www.postfix.org/SMTPD_POLICY_README.html): the data of the SMTP session and the envelope, not the message itself.
 
-With Ansible, see "Upgrading from 0.x" in the [role's README](https://github.com/onlime/ansible-role-policyd-rate-guard#upgrading-from-0x): move the old installation away, then role v1.0.0 installs 1.0 fresh. Manually:
+- **`Cc` and `Subject`** (like the `To` and `From` headers) are message headers. They aren't part of the protocol. Looking them up in the queue doesn't work either (we tried, with `postcat` and the queue ID): in `smtpd_data_restrictions`, Postfix asks PolicydRateGuard at the `DATA` command, before the client has sent the message at all.
+- **`Bcc`** doesn't exist for a mail server: a mail client passes these recipients in the envelope (`RCPT TO`) like all others, and is supposed to leave them out of the headers.
+- **Several recipients:** Postfix only passes the recipient address on if there is exactly one. Otherwise `to_addr` stays empty, and `rcpt_count` has the number, which includes all To, Cc and Bcc recipients.
 
-1. Stop and disable the old service, which occupies port 10033: `systemctl disable --now policyd-rate-guard.service`.
-2. Don't reuse the old checkout: 0.x deployments made it owned by `postfix`, so it must be considered untrusted. Move it aside, clone the release fresh as root and create a new venv (steps 2–4 above).
-3. Move the configuration from `/opt/policyd-rate-guard/.env` to `/etc/policyd-rate-guard/policyd-rate-guard.env`, and `yoyo.ini` to `/etc/policyd-rate-guard/yoyo.ini` with an absolute `sources = /opt/policyd-rate-guard/database/migrations`. Delete the old files, they were world-readable: rotate the passwords, and the webhook secret on both sides at the same time (a mismatch makes every webhook call fail).
-4. Replace `run.py`/`cleanup.py` in custom units or scripts with `venv/bin/policyd-rate-guard serve` / `cleanup`.
-5. Set `MESSAGE_RETENTION` if you haven't: 0.x kept all messages forever by default. The first cleanup purges the backlog in batches.
-6. A unix socket is no longer bound by the daemon: remove `SOCKET=/path` (rejected at startup) and set it up in the socket unit instead (`ListenStream=`, see above).
-7. The webhook always sends a JWT: remove `WEBHOOK_USE_JWT=False` and a `{token}` in `WEBHOOK_URL`, and verify the JWT on the receiving side (see below).
-8. `LOG_FILE` must be below `/var/log/policyd-rate-guard/`, the only log directory the hardened unit can write to (`LogsDirectory=`). A log file elsewhere makes the service fail at startup.
-9. `WEBHOOK_SECRET` must decode to at least 32 bytes (HS256). Generate a new one with `openssl rand -base64 32`.
-
-The database schema is unchanged.
+That's why v1.1.0 dropped the columns `cc_addr`, `bcc_addr` and `subject` of the `messages` table: they have always been empty (0.x looked for attributes that Postfix never sends, 1.0 didn't write them at all). To find the recipients of an accepted message, search Postfix's `mail.log` for its queue ID (`msgid`). Headers are only available to a [milter](https://www.postfix.org/MILTER_README.html) or [`header_checks`](https://www.postfix.org/header_checks.5.html) (e.g. `/^Subject:/ INFO`, which logs the subject of every message; mind the privacy of your users).
 
 ## Configuration ⚙️
 
@@ -167,13 +159,14 @@ All settings are environment variables, usually from `/etc/policyd-rate-guard/po
 | `QUOTA` | `1000` | Default quota (recipients and messages per period) of new senders |
 | `ACTION_TEXT_BLOCKED` | `Rate limit reached, retry later` | Text of the `DEFER_IF_PERMIT` answer for senders over quota |
 | `FAIL_ACTION` | `DUNNO` | Answer on internal errors (e.g. database down): `DUNNO` (accept) or `DEFER_IF_PERMIT` |
+| `NETWORKS_ALERT_THRESHOLD` | `0` | Alert (log and webhook) when a sender has sent from this many different networks in 24 hours, `0`: off. See below. |
 | `SOCKET` | `127.0.0.1,10033` | Only without socket activation: `host,port` (IPv6 as `::1,10033`). A unix socket is set up in the socket unit. |
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `LOG_FILE` | | Log file, e.g. `/var/log/policyd-rate-guard/policyd-rate-guard.log` |
 | `LOG_CONSOLE`, `SYSLOG` | `False` | Log to stderr (the journal under systemd) and/or syslog (`LOG_MAIL`). Without any of `LOG_FILE`, `LOG_CONSOLE`, `SYSLOG`, logs go to stderr. |
 | `MESSAGE_RETENTION` | `0` | Days to keep rows in `messages`; `0` keeps them forever |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT` | , `dev` | Error reporting to [Sentry](https://sentry.io/) |
-| `WEBHOOK_ENABLED` | `False` | Call a webhook when a sender reaches the quota, see below |
+| `WEBHOOK_ENABLED` | `False` | Call a webhook when a sender reaches the quota (or sends from many networks), see below |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | | Webhook URL, shared secret for the JWT (base64, at least 32 bytes) |
 | `WEBHOOK_ALLOW_HTTP` | `False` | Allow `http://` webhook URLs (local development only) |
 
@@ -185,9 +178,29 @@ The log line of each counted message has this format (scripts may rely on it):
 
 Blocked messages are logged at `WARNING` with `status=BLOCKED`, the one that reached the quota with `status=BLOCKED (QUOTA_LIMIT_REACHED)`. A message counted after Postfix already got `FAIL_ACTION` (no decision within 8 s) shows the answer Postfix got, with `(DECIDE_TIMEOUT)`.
 
+### Abuse reports
+
+When a sender reaches the quota (once per period), the line also shows what it did in the last 24 hours, so a compromised account can be told apart from a newsletter. The status stays at the end:
+
+```
+2026-11-08 12:34:56,789 WARNING 4XyZ1abc2: client=unknown[192.0.2.10], helo=mail.example.net, sasl_method=PLAIN, sasl_username=user@example.com, from=user@example.com, to=None, recipient_count=20, curr_count=1005/1000, messages_24h=412, blocked_24h=1, client_ips_24h=118, networks_24h=104, status=BLOCKED (QUOTA_LIMIT_REACHED)
+```
+
+An account whose password was stolen is often used by a botnet, with every message from another IP address. With `NETWORKS_ALERT_THRESHOLD`, that's reported long before the quota is reached: once a sender has sent from this many different networks (IPv4 `/16`, IPv6 `/32`) within 24 hours, the line of that message is logged at `WARNING` with the same numbers and `status=ACCEPTED (MANY_NETWORKS)`, at most once per sender in 24 hours. It only reports, nothing is blocked. Several reasons are separated by a comma, e.g. `status=BLOCKED (QUOTA_LIMIT_REACHED, MANY_NETWORKS)`.
+
+Pick a value well above what your users need: home, office and mobile are 3 networks, and devices at several sites sharing one account add up as well. 10 is a good start: on our mail servers, no legitimate sender had more than 7 on one day. This query shows how many networks your senders had on one of the last 30 days (IPv4 only):
+
+```sql
+SELECT `sender`, DATE(`created_at`) AS `day`, COUNT(DISTINCT SUBSTRING_INDEX(`client_address`, '.', 2)) AS `networks`
+FROM `messages` WHERE `created_at` > NOW() - INTERVAL 30 DAY AND `client_address` LIKE '%.%'
+GROUP BY `sender`, `day` ORDER BY `networks` DESC LIMIT 20;
+```
+
+Both reports are written after Postfix got its answer, so they never delay or change a decision.
+
 ### Configure the API webhook (optional)
 
-PolicydRateGuard can call an external API when a sender reaches the quota, once per period (the first blocked message). The webhook is called after Postfix got its answer, with a 3 s connect and 10 s read timeout, so it can't delay mail; a restart waits for a call in flight for 2 s at most (logged at ERROR if abandoned). It POSTs a JSON object like this:
+PolicydRateGuard can call an external API when a sender reaches the quota, once per period (the first blocked message), and when it sends from many networks (see above). The webhook is called after Postfix got its answer, with a 3 s connect and 10 s read timeout, so it can't delay mail; a restart waits for a call in flight for 2 s at most (logged at ERROR if abandoned). It POSTs a JSON object like this:
 
 ```json
 {
@@ -201,9 +214,16 @@ PolicydRateGuard can call an external API when a sender reaches the quota, once 
     "timestamp": "2026-11-08 12:34:56",
     "quota": 1000,
     "quota_reset": 1000,
-    "used": 1005
+    "used": 1005,
+    "event": "quota_reached",
+    "messages_24h": 412,
+    "blocked_24h": 1,
+    "client_ips_24h": 118,
+    "networks_24h": 104
 }
 ```
+
+`event` is `quota_reached`, or `many_networks` for the alert on many networks, where the sender may still be far below the quota (`used` and `quota` tell). The `…_24h` values are the sender's last 24 hours; they are `null` if they couldn't be read from the database.
 
 ```ini
 WEBHOOK_ENABLED=True
@@ -279,6 +299,43 @@ class AccessApiWebhookPolicyd
 > [!NOTE]
 > For a webhook running on your development machine, use `http://host.docker.internal:8080/…` in `.env.docker` together with `WEBHOOK_ALLOW_HTTP=True`.
 
+## Upgrade 🔄
+
+Read the notes on the version you come from first, see below. With Ansible, then update the [role](https://github.com/onlime/ansible-role-policyd-rate-guard) to the release of the same version and run it. Manually, from 1.0 or later, in this order (the old version keeps counting until the restart):
+
+```bash
+$ cd /opt/policyd-rate-guard
+$ git fetch --tags && git checkout v1.1.0
+$ rm -rf build
+$ venv/bin/pip install --only-binary=:all: .
+$ venv/bin/yoyo apply --config /etc/policyd-rate-guard/yoyo.ini
+$ POLICYD_ENV_FILE=/etc/policyd-rate-guard/policyd-rate-guard.env venv/bin/policyd-rate-guard check
+$ systemctl restart policyd-rate-guard.service
+```
+
+### Upgrading from 1.0
+
+- The migrations drop the columns `cc_addr`, `bcc_addr` and `subject` of `messages`. They are empty, but a query of your own that selects them would fail.
+- They run while mail is being counted: the index on `messages` is built online (about a second for 900,000 messages in our test), the columns are changed instantly. Don't run them during a database backup. A migration that can't get its lock within 10 s gives up and changes nothing (yoyo reports `SAVEPOINT … does not exist` last, and `Lock wait timeout exceeded` above it): just run `yoyo apply` again.
+- The webhook payload has new keys, and with `NETWORKS_ALERT_THRESHOLD` the webhook is also called for senders **below** the quota. Before you set it, make sure that the receiving side looks at `event`, otherwise it takes the alert for a reached quota.
+- To go back, check out `v1.0.0`, install it and restart. It works with the new schema too, so leave the migrations in place.
+
+### Upgrading from 0.7.x
+
+With Ansible, see "Upgrading from 0.x" in the [role's README](https://github.com/onlime/ansible-role-policyd-rate-guard#upgrading-from-0x): move the old installation away, then the role installs the current release fresh. Manually:
+
+1. Stop and disable the old service, which occupies port 10033: `systemctl disable --now policyd-rate-guard.service`.
+2. Don't reuse the old checkout: 0.x deployments made it owned by `postfix`, so it must be considered untrusted. Move it aside, clone the release fresh as root and create a new venv (steps 2–4 of the [setup](#setup)).
+3. Move the configuration from `/opt/policyd-rate-guard/.env` to `/etc/policyd-rate-guard/policyd-rate-guard.env`, and `yoyo.ini` to `/etc/policyd-rate-guard/yoyo.ini` with an absolute `sources = /opt/policyd-rate-guard/database/migrations`. Delete the old files, they were world-readable: rotate the passwords, and the webhook secret on both sides at the same time (a mismatch makes every webhook call fail).
+4. Replace `run.py`/`cleanup.py` in custom units or scripts with `venv/bin/policyd-rate-guard serve` / `cleanup`.
+5. Set `MESSAGE_RETENTION` if you haven't: 0.x kept all messages forever by default. The first cleanup purges the backlog in batches.
+6. A unix socket is no longer bound by the daemon: remove `SOCKET=/path` (rejected at startup) and set it up in the socket unit instead (`ListenStream=`, see [Configure Postfix](#configure-postfix)).
+7. The webhook always sends a JWT: remove `WEBHOOK_USE_JWT=False` and a `{token}` in `WEBHOOK_URL`, and verify the JWT on the receiving side (see [Configure the API webhook](#configure-the-api-webhook-optional)).
+8. `LOG_FILE` must be below `/var/log/policyd-rate-guard/`, the only log directory the hardened unit can write to (`LogsDirectory=`). A log file elsewhere makes the service fail at startup.
+9. `WEBHOOK_SECRET` must decode to at least 32 bytes (HS256). Generate a new one with `openssl rand -base64 32`.
+
+The database can stay: the migrations in step 3 of the setup bring it up to date, see also "Upgrading from 1.0".
+
 ## Development 👩‍💻
 
 You need Python 3.13+ and Docker.
@@ -308,7 +365,7 @@ The tests come in three levels. Each needs a bit more and tests more of the real
 | --- | --- | --- | --- |
 | Unit | Policy protocol parser, configuration, logging, webhook, Sentry scrubbing, the asyncio server, systemd socket activation | Nothing | Seconds |
 | Database | Counting and blocking, 50 parallel first mails of a new sender, quota changes by other tools, the nightly reset and purge, migrations, the CLI (`check`, `cleanup`) | Docker, or any MySQL 8.4+ or MariaDB server | Seconds |
-| End-to-end | Real mails through Postfix 3.10 with SASL login: the SMTP reply, the counters, the `messages` row, the log line and the webhook, for a set of mails with To/Cc/Bcc recipients and edge cases | Docker | About a minute (the first build takes a few) |
+| End-to-end | Real mails through Postfix 3.10 with SASL login: the SMTP reply, the counters, the `messages` row, the log line and the webhook, for a set of mails with To/Cc/Bcc recipients and edge cases, and for one sender from several networks | Docker | About a minute (the first build takes a few) |
 
 **Unit tests** run without any setup. Tests that need a database or Postfix are skipped and listed as `SKIPPED` with the reason:
 
@@ -390,9 +447,9 @@ $ yoyo apply
 Update `__version__` in `src/policyd_rate_guard/__init__.py` and `CHANGELOG.md`, push a tag `vX.Y.Z` and create the GitHub release with the changelog section:
 
 ```bash
-$ git tag -a v1.0.0 -m v1.0.0 && git push origin v1.0.0
-$ awk '/^## / { if (f) exit; if (index($0, "[v1.0.0]")) { f = 1; next } } f' CHANGELOG.md > /tmp/release-notes.md
-$ gh release create v1.0.0 --verify-tag --title v1.0.0 --notes-file /tmp/release-notes.md
+$ git tag -a v1.1.0 -m v1.1.0 && git push origin v1.1.0
+$ awk '/^## / { if (f) exit; if (index($0, "[v1.1.0]")) { f = 1; next } } f' CHANGELOG.md > /tmp/release-notes.md
+$ gh release create v1.1.0 --verify-tag --title v1.1.0 --notes-file /tmp/release-notes.md
 ```
 
 ## Credits 🙏

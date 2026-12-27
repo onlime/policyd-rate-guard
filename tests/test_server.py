@@ -16,9 +16,9 @@ import requests
 from policyd_rate_guard import server as server_module
 from policyd_rate_guard.config import DbSettings, Settings, TcpAddress, WebhookSettings
 from policyd_rate_guard.log import ContextFilter
-from policyd_rate_guard.protocol import PolicyRequest
+from policyd_rate_guard.protocol import Action, PolicyRequest
 from policyd_rate_guard.server import PolicyServer, bind_listen_socket
-from policyd_rate_guard.service import INVALID_ACTION, Handover, Outcome
+from policyd_rate_guard.service import Handover, Outcome
 from policyd_rate_guard.webhook import Webhook, WebhookPayload
 
 from .helpers import postfix_request
@@ -31,13 +31,13 @@ class FakeService:
     """Answers DUNNO without sasl_username (pre-check), else OK (or ``outcome``) after ``delay`` (counting), and
     ``store_delay`` (storing and logging, after the decision has been handed over)."""
 
-    outcome: Outcome = field(default_factory=lambda: Outcome('OK'))
+    outcome: Outcome = field(default_factory=lambda: Outcome(Action.OK))
     delay: float = 0.0
     store_delay: float = 0.0
     decided: list[PolicyRequest] = field(default_factory=list)
 
     def precheck(self, request: PolicyRequest) -> Outcome | None:
-        return None if request.sasl_username else Outcome('DUNNO')
+        return None if request.sasl_username else Outcome(Action.DUNNO)
 
     def decide(self, request: PolicyRequest, handover: Handover | None = None) -> Outcome:
         if self.delay:
@@ -147,7 +147,7 @@ async def test_oversized_request_is_deferred_and_closed(
     reader, writer = await run.connect()
     writer.write(b'request=smtpd_access_policy\nsender=' + b'x' * 10000 + b'\n\n')
     await writer.drain()
-    assert await asyncio.wait_for(reader.read(), 5) == f'action={INVALID_ACTION}\n\n'.encode()
+    assert await asyncio.wait_for(reader.read(), 5) == b'action=DEFER_IF_PERMIT Invalid policy request\n\n'
     writer.close()
     await run.server.shutdown()
 
@@ -197,7 +197,7 @@ async def test_unexpected_error_closes_the_connection(
 async def test_webhook_runs_after_the_reply(server_factory: Callable[..., Any]) -> None:
     """A slow webhook must not delay the answer to Postfix (0.x called it before replying, without timeout)."""
     webhook = FakeWebhook()
-    run = await server_factory(FakeService(Outcome('DEFER_IF_PERMIT Rate limit reached', PAYLOAD)), webhook)
+    run = await server_factory(FakeService(Outcome(Action.DEFER_IF_PERMIT, 'Rate limit reached', (PAYLOAD,))), webhook)
     reader, writer = await run.connect()
     assert (
         await ask(reader, writer, postfix_request('u@example.com')) == b'action=DEFER_IF_PERMIT Rate limit reached\n\n'
@@ -211,6 +211,19 @@ async def test_webhook_runs_after_the_reply(server_factory: Callable[..., Any]) 
     assert webhook.calls == [PAYLOAD]
     writer.close()
     await run.server.shutdown()
+
+
+async def test_several_webhooks_for_one_request(server_factory: Callable[..., Any]) -> None:
+    """A message can reach the quota and the number of networks at the same time."""
+    webhook = FakeWebhook()
+    webhook.release.set()
+    alert = replace(PAYLOAD, event='many_networks')
+    run = await server_factory(FakeService(Outcome(Action.OK, notify=(PAYLOAD, alert))), webhook)
+    reader, writer = await run.connect()
+    assert await ask(reader, writer, postfix_request('u@example.com')) == b'action=OK\n\n'
+    writer.close()
+    await run.server.shutdown()
+    assert sorted(call.event for call in webhook.calls) == ['many_networks', 'quota_reached']
 
 
 async def test_shutdown_lets_busy_requests_finish(server_factory: Callable[..., Any]) -> None:
@@ -292,13 +305,13 @@ async def test_undecided_requests_get_fail_action_before_postfix_gives_up(
     """A slow database: FAIL_ACTION before Postfix's timeout (no retry, so no double count), and a request still
     waiting for a worker is dropped instead of being counted later."""
     monkeypatch.setattr(server_module, 'DECIDE_TIMEOUT', 0.2)
-    run = await server_factory(FakeService(delay=0.6), db=DbSettings(pool_maxconnections=1))
+    run = await server_factory(FakeService(delay=0.4), db=DbSettings(pool_maxconnections=1))
     first, second = await run.connect(), await run.connect()
     first[1].write(postfix_request('u@example.com', queue_id='SLOW1'))
     second[1].write(postfix_request('u@example.com', queue_id='SLOW2'))
     assert await asyncio.wait_for(first[0].readuntil(b'\n\n'), 5) == b'action=DUNNO\n\n'
     assert await asyncio.wait_for(second[0].readuntil(b'\n\n'), 5) == b'action=DUNNO\n\n'
-    await asyncio.sleep(0.8)  # the first one finishes in its worker, the second never starts
+    await asyncio.sleep(0.8)  # the first one finishes in its worker; the second would by now, but never starts
     assert [r.queue_id for r in run.service.decided] == ['SLOW1']
     assert 'No decision within 0 s (database slow or workers busy), answering DUNNO' in caplog.text
     for _, writer in (first, second):
@@ -313,7 +326,7 @@ async def test_the_decision_is_answered_while_still_storing(
     timeout, and the webhook fires."""
     webhook = FakeWebhook()
     webhook.release.set()
-    blocked = Outcome('DEFER_IF_PERMIT Rate limit reached', PAYLOAD)
+    blocked = Outcome(Action.DEFER_IF_PERMIT, 'Rate limit reached', (PAYLOAD,))
     run = await server_factory(FakeService(blocked, store_delay=1.0), webhook)
     reader, writer = await run.connect()
     started = time.monotonic()
@@ -342,7 +355,9 @@ async def test_a_decision_made_too_late_still_notifies(
     monkeypatch.setattr(server_module, 'DECIDE_TIMEOUT', 0.2)
     webhook = FakeWebhook()
     webhook.release.set()
-    run = await server_factory(FakeService(Outcome('DEFER_IF_PERMIT Rate limit reached', PAYLOAD), delay=0.5), webhook)
+    run = await server_factory(
+        FakeService(Outcome(Action.DEFER_IF_PERMIT, 'Rate limit reached', (PAYLOAD,)), delay=0.5), webhook
+    )
     reader, writer = await run.connect()
     assert await ask(reader, writer, postfix_request('u@example.com')) == b'action=DUNNO\n\n'
     for _ in range(100):
@@ -362,7 +377,7 @@ async def test_shutdown_waits_for_a_webhook_only_briefly(
     gives up on them after 10 s and retries (counted twice)."""
     monkeypatch.setattr(server_module, 'WEBHOOK_SHUTDOWN_GRACE', 0.3)
     webhook = FakeWebhook()  # never released
-    run = await server_factory(FakeService(Outcome('DEFER_IF_PERMIT Rate limit reached', PAYLOAD)), webhook)
+    run = await server_factory(FakeService(Outcome(Action.DEFER_IF_PERMIT, 'Rate limit reached', (PAYLOAD,))), webhook)
     reader, writer = await run.connect()
     await ask(reader, writer, postfix_request('u@example.com'))
     writer.close()
@@ -391,7 +406,7 @@ async def test_webhook_failure_is_logged_with_the_queue_id(
     secret = 'Wk9YZXliVlVtY2pQcFlFUm9KY1U1ZkFFaUpWTk1FU20='  # 32 bytes
     webhook = Webhook(WebhookSettings(enabled=True, url='https://x.invalid/{sender}', secret=secret), logger)
     webhook.session.post = MagicMock(side_effect=requests.ConnectionError('down'))  # type: ignore[method-assign]
-    run = await server_factory(FakeService(Outcome('DEFER_IF_PERMIT Rate limit reached', PAYLOAD)), webhook)
+    run = await server_factory(FakeService(Outcome(Action.DEFER_IF_PERMIT, 'Rate limit reached', (PAYLOAD,))), webhook)
     reader, writer = await run.connect()
     await ask(reader, writer, postfix_request('u@example.com'))
     for _ in range(100):
@@ -464,7 +479,9 @@ async def test_a_webhook_after_the_shutdown_is_logged_not_lost_silently(
     monkeypatch.setattr(server_module, 'WEBHOOK_SHUTDOWN_GRACE', 0.2)
     webhook = FakeWebhook()
     webhook.release.set()
-    run = await server_factory(FakeService(Outcome('DEFER_IF_PERMIT Rate limit reached', PAYLOAD), delay=1.0), webhook)
+    run = await server_factory(
+        FakeService(Outcome(Action.DEFER_IF_PERMIT, 'Rate limit reached', (PAYLOAD,)), delay=1.0), webhook
+    )
     reader, writer = await run.connect()
     assert await ask(reader, writer, postfix_request('u@example.com')) == b'action=DUNNO\n\n'
     writer.close()

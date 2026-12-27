@@ -1,5 +1,6 @@
 import logging
 from base64 import b64decode
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import MagicMock
@@ -82,6 +83,19 @@ def test_placeholders_are_url_encoded(logger: logging.Logger) -> None:
     hook = webhook(logger, url='https://example.com/api/{sender}/{client_name}?msgid={msgid}')
     url, _ = hook.build_request(payload(sender='a/../b?c#d@example.com'))
     assert url == 'https://example.com/api/a%2F..%2Fb%3Fc%23d@example.com/unknown?msgid=TEST1234567'
+
+
+def test_events_are_told_apart(logger: logging.Logger) -> None:
+    """By the key `event`, also in the URL. The values of the last 24 hours are null if they couldn't be read."""
+    hook = webhook(logger, url='https://example.com/api/{event}/{sender}?networks={networks_24h}')
+    post = mock_post(hook)
+    assert hook.call(payload())
+    assert hook.call(replace(payload(), event='many_networks', networks_24h=10))
+    quota, alert = post.call_args_list
+    assert quota.args[0] == 'https://example.com/api/quota_reached/test@example.com?networks='
+    assert (quota.kwargs['json']['event'], quota.kwargs['json']['networks_24h']) == ('quota_reached', None)
+    assert alert.args[0] == 'https://example.com/api/many_networks/test@example.com?networks=10'
+    assert (alert.kwargs['json']['event'], alert.kwargs['json']['networks_24h']) == ('many_networks', 10)
 
 
 def test_failed_call_logs_only_the_url_template(logger: logging.Logger, caplog: pytest.LogCaptureFixture) -> None:

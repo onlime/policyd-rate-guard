@@ -17,11 +17,13 @@ from policyd_rate_guard.config import DbSettings, Settings, TcpAddress, WebhookS
 from policyd_rate_guard.db import Database, mysql_errno
 from policyd_rate_guard.protocol import parse_request
 from policyd_rate_guard.ratelimit import (
+    ACTIVITY_SQL,
     PURGE_SELECT_SQL,
     Decision,
     check_writes,
     count_message,
     is_over_quota,
+    network,
     purge_messages,
     reset_counters,
 )
@@ -70,6 +72,21 @@ def test_other_errors_are_not_retried() -> None:
     assert mysql_errno(ValueError('x')) is None
 
 
+@pytest.mark.parametrize(
+    ('address', 'expected'),
+    [
+        ('192.0.2.1', '192.0.0.0/16'),
+        ('192.0.255.254', '192.0.0.0/16'),
+        ('2001:db8:ffff::2', '2001:db8::/32'),
+        ('unknown', None),
+        ('192.0.2.256', None),
+        (None, None),
+    ],
+)
+def test_network(address: str | None, expected: str | None) -> None:
+    assert network(address) == expected
+
+
 # --- against a real database -------------------------------------------------------------------------------------
 
 
@@ -101,8 +118,8 @@ def test_blocking_semantics(
 ) -> None:
     svc = PolicyService(make_settings(quota=3, webhook=WEBHOOK), db, logger)
     outcomes = [decide(svc, sender) for _ in range(5)]
-    assert [o.action.split()[0] for o in outcomes] == ['OK', 'OK', 'OK', 'DEFER_IF_PERMIT', 'DEFER_IF_PERMIT']
-    assert [o.notify is not None for o in outcomes] == [False, False, False, True, False]  # webhook once
+    assert [o.action for o in outcomes] == ['OK', 'OK', 'OK', 'DEFER_IF_PERMIT', 'DEFER_IF_PERMIT']
+    assert [bool(o.notify) for o in outcomes] == [False, False, False, True, False]  # webhook once
     row = counters(raw_db, sender)
     # Blocked messages are still counted (as in 0.x), so retries keep raising the counters
     assert (row['msg_counter'], row['rcpt_counter'], row['msg_total']) == (5, 5, 5)
@@ -116,7 +133,7 @@ def test_message_counter_blocks_too(
     db: Database, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
 ) -> None:
     svc = PolicyService(make_settings(quota=2), db, logger)
-    assert [decide(svc, sender, rcpt=0).action.split()[0] for _ in range(3)] == ['OK', 'OK', 'DEFER_IF_PERMIT']
+    assert [decide(svc, sender, rcpt=0).action for _ in range(3)] == ['OK', 'OK', 'DEFER_IF_PERMIT']
 
 
 @pytest.mark.db
@@ -138,12 +155,38 @@ def test_long_values_are_clamped(db: Database, raw_db: Any, sender: str, make_se
                                  logger: logging.Logger) -> None:  # fmt: skip
     """A From over 255 characters failed with 'Data too long' under strict sql_mode, after counting."""
     svc = PolicyService(make_settings(quota=0), db, logger)
-    outcome = decide(svc, sender, sender='z' * 300 + '@example.com', client_name='c' * 300)
-    assert outcome.action.startswith('DEFER_IF_PERMIT')
+    outcome = decide(
+        svc,
+        sender,
+        sender='z' * 300 + '@example.com',
+        client_name='c' * 300,
+        helo_name='h' * 300,
+        sasl_method='m' * 300,
+    )
+    assert outcome.action == 'DEFER_IF_PERMIT'
     with raw_db.cursor() as cursor:
-        cursor.execute('SELECT `from_addr`, `client_name` FROM `messages` WHERE `sender` = %s', (sender,))
+        cursor.execute(
+            'SELECT `from_addr`, `client_name`, `helo`, `sasl_method` FROM `messages` WHERE `sender` = %s', (sender,)
+        )
         row = cursor.fetchone()
-    assert row == {'from_addr': 'z' * 255, 'client_name': 'c' * 255}
+    assert row == {'from_addr': 'z' * 255, 'client_name': 'c' * 255, 'helo': 'h' * 255, 'sasl_method': 'm' * 32}
+
+
+@pytest.mark.db
+def test_helo_and_sasl_method_are_stored(
+    db: Database, raw_db: Any, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    svc = PolicyService(make_settings(), db, logger)
+    decide(svc, sender, helo_name='[192.0.2.10]')
+    decide(svc, sender, helo_name='')
+    decide(svc, sender, helo_name='b🤖t.example.net')  # the client chooses it freely, also to hide from the reports
+    with raw_db.cursor() as cursor:
+        cursor.execute('SELECT `helo`, `sasl_method` FROM `messages` WHERE `sender` = %s ORDER BY `id`', (sender,))
+        assert cursor.fetchall() == [
+            {'helo': '[192.0.2.10]', 'sasl_method': 'PLAIN'},
+            {'helo': None, 'sasl_method': 'PLAIN'},
+            {'helo': 'b🤖t.example.net', 'sasl_method': 'PLAIN'},
+        ]
 
 
 @pytest.mark.db
@@ -160,11 +203,11 @@ def test_concurrent_first_mails_are_all_counted(
 
     with ThreadPoolExecutor(50) as pool:
         outcomes = list(pool.map(one, range(50)))
-    actions = [o.action.split()[0] for o in outcomes]
+    actions = [o.action for o in outcomes]
     assert actions.count('OK') == 10
     assert actions.count('DEFER_IF_PERMIT') == 40
     assert 'DUNNO' not in actions
-    assert sum(o.notify is not None for o in outcomes) == 1
+    assert sum(len(o.notify) for o in outcomes) == 1
     row = counters(raw_db, sender)
     assert (row['msg_counter'], row['rcpt_counter'], row['msg_total'], row['rcpt_total']) == (50, 50, 50, 50)
 
@@ -311,7 +354,7 @@ async def test_a_message_counted_after_the_timeout_is_recorded_as_answered(
     with raw_db.cursor() as cursor:
         cursor.execute('SELECT `msgid`, `blocked` FROM `messages` WHERE `sender` = %s ORDER BY `id`', (sender,))
         assert [(r['msgid'], r['blocked']) for r in cursor.fetchall()] == [('LATE1', 0), ('LATE2', 0)]
-    assert 'status=ACCEPTED (DECIDE_TIMEOUT)' in caplog.text
+    assert 'status=ACCEPTED (DECIDE_TIMEOUT, QUOTA_LIMIT_REACHED)' in caplog.text
 
 
 @pytest.mark.db
@@ -357,3 +400,183 @@ def test_counters_stop_at_the_column_maximum(
     assert decide(svc, sender, rcpt=10).action == 'OK'
     row = counters(raw_db, sender)
     assert (row['msg_total'], row['rcpt_total']) == (4294967295, 4294967295)
+
+
+# --- the last 24 hours of a sender, and the alert on many networks
+
+
+def add_messages(raw_db: Any, sender: str, addresses: list[str | None], hours_ago: float, blocked: int = 0) -> None:
+    """Earlier messages of a sender that has sent at least one already (which creates its `ratelimits` row)."""
+    with raw_db.cursor() as cursor:
+        cursor.executemany(
+            'INSERT INTO `messages` (`ratelimit_id`, `sender`, `rcpt_count`, `blocked`, `client_address`, '
+            '`created_at`) SELECT `id`, `sender`, 1, %s, %s, DATE_SUB(NOW(), INTERVAL %s MINUTE) '
+            'FROM `ratelimits` WHERE `sender` = %s',
+            [(blocked, address, round(hours_ago * 60), sender) for address in addresses],
+        )
+
+
+def alert_service(
+    db: Database, make_settings: Callable[..., Settings], logger: logging.Logger, **overrides: Any
+) -> PolicyService:
+    settings = {'webhook': WEBHOOK, 'networks_alert_threshold': 3} | overrides
+    return PolicyService(make_settings(**settings), db, logger)
+
+
+def events(outcomes: list[Any]) -> list[str]:
+    return [payload.event for outcome in outcomes for payload in outcome.notify]
+
+
+@pytest.mark.db
+def test_quota_report_covers_24_hours_of_this_sender(
+    db: Database,
+    raw_db: Any,
+    sender: str,
+    make_settings: Callable[..., Settings],
+    logger: logging.Logger,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Also across the nightly reset of the counters, which would hide what happened just before midnight."""
+    svc = PolicyService(make_settings(quota=1, webhook=WEBHOOK), db, logger)
+    other = f'other-{sender}'
+    decide(svc, other, client_address='203.0.113.99')
+    add_messages(raw_db, other, ['198.18.0.1', '198.19.0.1'], hours_ago=1)
+    decide(svc, sender, client_address='192.0.2.10')
+    add_messages(raw_db, sender, ['198.51.100.1', '198.51.100.2', '2001:db8::1', None, 'unknown'], hours_ago=23)
+    add_messages(raw_db, sender, ['203.0.113.1', '203.0.113.1'], hours_ago=2, blocked=1)
+    add_messages(raw_db, sender, ['198.18.0.1', '198.19.0.1'], hours_ago=25)
+    reset_counters(db)
+    decide(svc, sender, client_address='192.0.2.10')
+    (payload,) = decide(svc, sender, client_address='192.0.2.11').notify
+    assert (payload.event, payload.used) == ('quota_reached', 2)
+    assert (payload.messages_24h, payload.blocked_24h) == (10, 3)
+    assert (payload.client_ips_24h, payload.networks_24h) == (6, 4)
+    assert 'messages_24h=10, blocked_24h=3, client_ips_24h=6, networks_24h=4' in caplog.text
+
+
+@pytest.mark.db
+def test_many_networks_alert_once_in_24_hours(
+    db: Database, raw_db: Any, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    svc = alert_service(db, make_settings, logger)
+    outcomes = [
+        decide(svc, sender, client_address=address)
+        # two networks with four addresses, the third network, then one more
+        for address in ('192.0.2.1', '192.0.77.1', '198.51.100.1', '198.51.100.2', '203.0.113.1', '2001:db8::1')
+    ]
+    assert {o.action for o in outcomes} == {'OK'}  # an alert never blocks
+    assert [[p.event for p in o.notify] for o in outcomes] == [[], [], [], [], ['many_networks'], []]
+    (payload,) = outcomes[4].notify
+    assert (payload.messages_24h, payload.client_ips_24h, payload.networks_24h) == (5, 5, 3)
+    assert (payload.used, payload.quota) == (5, 1000)
+
+    # a restarted daemon doesn't repeat it either
+    svc = alert_service(db, make_settings, logger)
+    assert not decide(svc, sender, client_address='198.18.0.1').notify
+
+    def alerted(minutes_ago: int) -> None:
+        with raw_db.cursor() as cursor:
+            cursor.execute(
+                'UPDATE `ratelimits` SET `networks_alerted_at` = DATE_SUB(NOW(), INTERVAL %s MINUTE) '
+                'WHERE `sender` = %s',
+                (minutes_ago, sender),
+            )
+
+    # 24 hours later: again
+    alerted(24 * 60 - 1)
+    assert not decide(svc, sender).notify
+    alerted(24 * 60 + 1)
+    assert events([decide(svc, sender) for _ in range(3)]) == ['many_networks']
+
+
+@pytest.mark.db
+def test_networks_older_than_24_hours_dont_count(
+    db: Database, raw_db: Any, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    svc = alert_service(db, make_settings, logger)
+    decide(svc, sender, client_address='192.0.2.1')
+    add_messages(raw_db, sender, ['198.51.100.1', '203.0.113.1', '2001:db8::1'], hours_ago=25)
+    assert not decide(svc, sender, client_address='198.51.100.1').notify
+    assert events([decide(svc, sender, client_address='203.0.113.1')]) == ['many_networks']
+
+
+@pytest.mark.db
+def test_no_alert_by_default(
+    db: Database, raw_db: Any, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    svc = PolicyService(make_settings(webhook=WEBHOOK), db, logger)
+    assert not events([decide(svc, sender, client_address=f'10.{i}.0.1') for i in range(20)])
+    assert counters(raw_db, sender)['networks_alerted_at'] is None
+
+
+@pytest.mark.db
+def test_a_message_can_reach_both_limits(
+    db: Database, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    svc = alert_service(db, make_settings, logger, quota=2)
+    outcomes = [decide(svc, sender, client_address=f'10.{i}.0.1') for i in range(4)]
+    assert [[p.event for p in o.notify] for o in outcomes] == [[], [], ['quota_reached', 'many_networks'], []]
+
+
+@pytest.mark.db
+@pytest.mark.parametrize('threshold', [2, 10, 25])
+def test_parallel_messages_alert_exactly_once(
+    threshold: int, db: Database, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    """50 messages from 25 networks at the same time: neither several alerts nor none."""
+    svc = alert_service(db, make_settings, logger, networks_alert_threshold=threshold)
+    barrier = threading.Barrier(50)
+
+    def one(i: int) -> Any:
+        barrier.wait()
+        return decide(svc, sender, client_address=f'10.{i // 2}.0.1')
+
+    with ThreadPoolExecutor(50) as pool:
+        outcomes = list(pool.map(one, range(50)))
+    assert {o.action for o in outcomes} == {'OK'}
+    assert events(outcomes) == ['many_networks']
+
+
+@pytest.mark.db
+def test_the_last_24_hours_are_read_through_the_index(raw_db: Any) -> None:
+    with raw_db.cursor() as cursor:
+        cursor.execute('SELECT VERSION() AS version')
+        if 'mariadb' not in cursor.fetchone()['version'].lower():
+            cursor.execute("SET SESSION explain_format = 'TRADITIONAL'")  # MySQL 9.x defaults to TREE
+        cursor.execute('EXPLAIN ' + ACTIVITY_SQL, {'ratelimit_id': 1})
+        (plan,) = cursor.fetchall()
+    assert (plan['key'], plan['type']) == ('messages_ratelimit_id_created_at_index', 'range')
+
+
+@pytest.mark.db
+@pytest.mark.parametrize(
+    ('undo', 'redo', 'error'),
+    [
+        (
+            'ALTER TABLE `ratelimits` DROP `networks_alerted_at`',
+            'ALTER TABLE `ratelimits` ADD `networks_alerted_at` timestamp NULL DEFAULT NULL',
+            'networks_alerted_at',
+        ),
+        (
+            'ALTER TABLE `messages` RENAME INDEX `messages_ratelimit_id_created_at_index` TO `x`',
+            'ALTER TABLE `messages` RENAME INDEX `x` TO `messages_ratelimit_id_created_at_index`',
+            'messages_ratelimit_id_created_at_index',
+        ),
+        (
+            'ALTER TABLE `messages` RENAME COLUMN `helo` TO `x`',
+            'ALTER TABLE `messages` RENAME COLUMN `x` TO `helo`',
+            'helo',
+        ),
+    ],
+)
+def test_check_fails_without_the_migrations(undo: str, redo: str, error: str, db: Database, raw_db: Any) -> None:
+    """Also with the alert turned off: the deployment stops, before the new daemon is started."""
+    with raw_db.cursor() as cursor:
+        cursor.execute(undo)
+    try:
+        with pytest.raises(pymysql.err.OperationalError, match=error):
+            check_writes(db, 1000)
+    finally:
+        with raw_db.cursor() as cursor:
+            cursor.execute(redo)
+    check_writes(db, 1000)

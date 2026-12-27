@@ -32,6 +32,7 @@ ROOT = Path(__file__).resolve().parents[2]
 PASSWORD = 'Example1234'
 SECRET = 'Wk9YZXliVlVtY2pQcFlFUm9KY1U1ZkFFaUpWTk1FU20='  # .env.docker
 QUOTA = 5  # .env.docker
+NETWORKS = 3  # NETWORKS_ALERT_THRESHOLD in .env.docker
 
 
 @pytest.fixture
@@ -70,6 +71,23 @@ def send(user: str, from_addr: str = 'sender@example.com', rcpts: list[str] | No
     with smtplib.SMTP('127.0.0.1', int(os.environ['E2E_SMTP_PORT']), local_hostname=helo, timeout=30) as smtp:
         smtp.login(user, PASSWORD)
         smtp.sendmail(from_addr, rcpts or ['rcpt@example.org'], b'Subject: e2e\r\n\r\nTest\r\n')
+
+
+def send_from(user: str, address: str, helo: str) -> int:
+    """Send a mail from another client address (Postfix's XCLIENT, allowed in the test container only)."""
+    with smtplib.SMTP('127.0.0.1', int(os.environ['E2E_SMTP_PORT']), timeout=30) as smtp:
+        smtp.ehlo()
+        code, reply = smtp.docmd('XCLIENT', f'ADDR={address} NAME=[UNAVAILABLE]')
+        assert code == 220, reply
+        smtp.local_hostname = helo
+        smtp.ehlo()  # XCLIENT starts a new session
+        smtp.login(user, PASSWORD)
+        smtp.mail(user)
+        smtp.rcpt('rcpt@example.org')
+        try:
+            return smtp.data(b'Subject: e2e network\r\n\r\nTest\r\n')[0]
+        except smtplib.SMTPDataError as e:
+            return e.smtp_code
 
 
 def send_bdat(user: str) -> tuple[int, bytes]:
@@ -119,6 +137,11 @@ def test_quota_blocks_at_data_and_webhook_fires_once(fresh: Any, db: Any) -> Non
     assert call['path'] == '/api/policyd/test01@example.com'
     assert call['json']['sender'] == user
     assert call['json']['used'] == QUOTA + 1
+    assert call['json']['event'] == 'quota_reached'
+    # the blocked message is included, the second one came after it
+    assert {key: value for key, value in call['json'].items() if key.endswith('_24h')} == {
+        'messages_24h': QUOTA + 1, 'blocked_24h': 1, 'client_ips_24h': 1, 'networks_24h': 1,
+    }  # fmt: skip
     claims = jwt.decode(call['authorization'].removeprefix('Bearer '), b64decode(SECRET), algorithms=['HS256'])
     assert claims['sub'] == user
 
@@ -128,6 +151,39 @@ def test_all_recipients_are_counted(fresh: Any, db: Any) -> None:
     user = fresh('test02@example.com')
     send(user, rcpts=['to@example.org', 'cc@example.org', 'bcc@example.org'])
     assert counters(db, user) == (1, 3)
+
+
+def test_many_networks_are_reported_once_then_the_quota(fresh: Any, db: Any) -> None:
+    """A stolen password used by a botnet: an alert at the third network, below the quota, then the reached quota."""
+    user = fresh('test03@example.com')
+    clients = ['192.0.2.1', '192.0.77.1', '198.51.100.1', '203.0.113.1', '233.252.0.1']  # the first two: one network
+    assert len(clients) == QUOTA
+    assert [send_from(user, address, 'bot.example.net') for address in clients] == [250] * QUOTA
+    assert send_from(user, '192.0.2.1', 'bot.example.net') == 450
+
+    rows = stored_messages(db, user, QUOTA + 1)
+    assert [row['client_address'] for row in rows] == [*clients, '192.0.2.1']
+    assert {(row['helo'], row['sasl_method'], row['client_name']) for row in rows} == {
+        ('bot.example.net', 'PLAIN', 'unknown')
+    }
+    calls = [call['json'] for call in webhook_calls(2)]
+    assert [(c['event'], c['client_address'], c['used'], c['quota']) for c in calls] == [
+        ('many_networks', '203.0.113.1', 4, QUOTA),
+        ('quota_reached', '192.0.2.1', 6, QUOTA),
+    ]
+    summary = ('messages_24h', 'blocked_24h', 'client_ips_24h', 'networks_24h')
+    assert [tuple(call[key] for key in summary) for call in calls] == [(4, 0, 4, NETWORKS), (6, 1, 5, 4)]
+    logs = daemon_log()
+    assert (
+        f' WARNING {rows[3]["msgid"]}: client=unknown[203.0.113.1], helo=bot.example.net, sasl_method=PLAIN, '
+        f'sasl_username={user}, from={user}, to=rcpt@example.org, recipient_count=1, curr_count=4/{QUOTA}, '
+        'messages_24h=4, blocked_24h=0, client_ips_24h=4, networks_24h=3, status=ACCEPTED (MANY_NETWORKS)\n'
+    ) in logs
+    assert (
+        f' WARNING {rows[5]["msgid"]}: client=unknown[192.0.2.1], helo=bot.example.net, sasl_method=PLAIN, '
+        f'sasl_username={user}, from={user}, to=rcpt@example.org, recipient_count=1, curr_count=6/{QUOTA}, '
+        'messages_24h=6, blocked_24h=1, client_ips_24h=5, networks_24h=4, status=BLOCKED (QUOTA_LIMIT_REACHED)\n'
+    ) in logs
 
 
 def test_padded_client_values_are_counted(fresh: Any, db: Any) -> None:
@@ -216,14 +272,17 @@ def stored_messages(db: Any, user: str, expected: int = 1) -> list[dict[str, Any
     return rows
 
 
+def daemon_log() -> str:
+    return subprocess.run(  # noqa: S603
+        ['docker', 'compose', 'logs', '--no-color', '--no-log-prefix', 'policyd'],  # noqa: S607
+        cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout  # fmt: skip
+
+
 def log_line(queue_id: str) -> list[str]:
     """The daemon's log line for a queue ID (4th field, as list-recipients-by-sender.sh reads it), split in fields."""
     for _ in range(50):
-        logs = subprocess.run(  # noqa: S603
-            ['docker', 'compose', 'logs', '--no-color', '--no-log-prefix', 'policyd'],  # noqa: S607
-            cwd=ROOT, capture_output=True, text=True, check=True,
-        ).stdout  # fmt: skip
-        for line in logs.splitlines():
+        for line in daemon_log().splitlines():
             fields = line.split()
             if len(fields) > 4 and fields[3] == f'{queue_id}:' and fields[4].startswith('client='):
                 return fields
@@ -264,6 +323,8 @@ def test_accepted_mail_is_counted_stored_and_logged(
     assert row['rcpt_count'] == counted
     assert row['blocked'] == 0
     assert row['to_addr'] == to_addr  # Postfix only sends the recipient for a single one
+    assert row['sasl_method'] == 'PLAIN'
+    assert row['helo']  # the name of the machine that runs the tests
     assert row['from_addr'] == ((user if mail.envelope_from is None else mail.envelope_from) or None)  # envelope
 
     fields = log_line(delivery.queue_id or '')
@@ -315,11 +376,9 @@ def test_database_down_fails_open_and_counting_resumes(fresh: Callable[[str], st
     finally:
         compose('up', '--detach', '--wait', 'db')
     assert delivery.code == 250, delivery.reply
-    logs = subprocess.run(  # noqa: S603
-        ['docker', 'compose', 'logs', '--no-color', '--no-log-prefix', 'policyd'],  # noqa: S607
-        cwd=ROOT, capture_output=True, text=True, check=True,
-    ).stdout  # fmt: skip
-    assert any(f' ERROR {delivery.queue_id}: ' in line and 'answering DUNNO' in line for line in logs.splitlines())
+    assert any(
+        f' ERROR {delivery.queue_id}: ' in line and 'answering DUNNO' in line for line in daemon_log().splitlines()
+    )
 
     delivery = deliver(user, Mail(to=(A, B)))
     assert delivery.code == 250
