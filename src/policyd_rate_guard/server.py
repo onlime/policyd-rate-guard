@@ -191,7 +191,8 @@ class PolicyServer:
                 loop.call_soon_threadsafe(_set_result, decided, outcome)
 
         handover = Handover(on_decision)
-        work = loop.run_in_executor(self.db_executor, self._decide, request, handover)
+        job = self.db_executor.submit(self._decide, request, handover)
+        work = asyncio.wrap_future(job)
         self._workers.add(work)
         work.add_done_callback(self._workers.discard)
         work.add_done_callback(_retrieve)
@@ -200,7 +201,7 @@ class PolicyServer:
             return decided.result()
         if work in done:
             return work.result()  # e.g. FAIL_ACTION after a database error
-        work.cancel()  # drops the request if it's still waiting for a worker
+        job.cancel()  # drops the request if it's still waiting for a worker (a running one stays in _workers)
         outcome = handover.give_up()  # counted just now: still the decision
         if outcome is None:
             with queue_id_context(request.queue_id):
@@ -223,14 +224,20 @@ class PolicyServer:
     def _notify(self, payload: WebhookPayload) -> None:
         # Per sender, a reached quota at most once per period and many networks at most once in 24 hours. A daemon
         # thread: a shutdown waits WEBHOOK_SHUTDOWN_GRACE at most.
-        if self.webhook is not None and self._stopped:
-            with queue_id_context(payload.msgid):
+        if self.webhook is None:
+            return
+        with queue_id_context(payload.msgid):
+            if self._stopped:
                 self.logger.error('Webhook call skipped: the daemon has stopped')
-        elif self.webhook is not None:
+                return
             name = f'webhook for {sanitize(payload.msgid, 64)}'
             thread = threading.Thread(target=self._call_webhook, args=(payload,), name=name, daemon=True)
             self._webhook_threads.add(thread)
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError:  # the system has no more threads
+                self._webhook_threads.discard(thread)
+                self.logger.exception('Webhook call failed')
 
     def _call_webhook(self, payload: WebhookPayload) -> None:
         try:

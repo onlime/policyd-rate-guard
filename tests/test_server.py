@@ -242,6 +242,24 @@ async def test_shutdown_lets_busy_requests_finish(server_factory: Callable[..., 
         w.close()
 
 
+@pytest.mark.parametrize(
+    ('delays', 'reply'), [({'store_delay': 0.6}, b'action=OK\n\n'), ({'delay': 0.6}, b'action=DUNNO\n\n')]
+)
+async def test_shutdown_waits_for_a_worker_whose_request_is_answered(
+    delays: dict[str, float], reply: bytes, server_factory: Callable[..., Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """It still stores the message (or counts it, if the answer was a timeout), and its webhook must not get lost."""
+    monkeypatch.setattr(server_module, 'DECIDE_TIMEOUT', 0.2)
+    webhook = FakeWebhook()
+    webhook.release.set()
+    run = await server_factory(FakeService(Outcome(Action.OK, notify=(PAYLOAD,)), **delays), webhook)
+    reader, writer = await run.connect()
+    assert await ask(reader, writer, postfix_request('u@example.com')) == reply
+    writer.close()
+    await run.server.shutdown()
+    assert webhook.calls == [PAYLOAD]
+
+
 async def test_run_notifies_systemd(
     server_factory: Callable[..., Any],
     make_settings: Callable[..., Settings],
@@ -397,6 +415,19 @@ def test_webhook_thread_name_is_escaped(make_settings: Callable[..., Settings], 
     assert thread.name.startswith('webhook for Q\\x1b[31m\\x0d') and len(thread.name) < 90
     webhook.release.set()
     thread.join(5)
+
+
+def test_a_webhook_without_a_free_thread_is_logged(
+    make_settings: Callable[..., Settings],
+    logger: logging.Logger,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    server = PolicyServer(make_settings(), FakeService(), FakeWebhook(), logger)  # type: ignore[arg-type]
+    monkeypatch.setattr(threading.Thread, 'start', MagicMock(side_effect=RuntimeError("can't start new thread")))
+    server._notify(PAYLOAD)
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == [('ERROR', 'Webhook call failed')]
+    assert not server._webhook_threads  # nothing to wait for at the shutdown
 
 
 async def test_webhook_failure_is_logged_with_the_queue_id(
