@@ -1,5 +1,19 @@
 # CHANGELOG
 
+## [v1.1.1](https://github.com/onlime/policyd-rate-guard/releases/tag/v1.1.1) (2026-12-27)
+
+For large mail servers, tested with 50 million messages, 500,000 senders and up to 300 mails per second: with a slow disk, the alert on many networks and the nightly purge could keep the database so busy that mails had to wait, and after 8 seconds were answered with `FAIL_ACTION` without being counted. Includes a database migration, see "Upgrading from 1.1.0" and "Large databases" in the README.
+
+**Fixed:**
+
+- **Alert on many networks** (`NETWORKS_ALERT_THRESHOLD`, new in 1.1.0): only one message at a time reads its sender's last 24 hours. 1.1.0 allowed one per sender, so several busy senders could occupy all workers. The index `messages_ratelimit_id_created_at_index` now has all columns of that query (`client_address` and `blocked` added), so the rows don't have to be read from the table any more. An upgrade from 1.0 builds it only once, because the first migration of 1.1.0 already builds the new one now.
+- **Nightly purge** (`MESSAGE_RETENTION`): 1,000 instead of 10,000 messages per batch, and a pause after each one. With a slow disk, the purge slowed down the counting, or failed every night, because a batch took longer than the read timeout of 10 seconds. It also stops after 20 hours and goes on the next night, as the counters aren't reset while a cleanup is still running.
+- **Nightly reset of the counters:** in batches of 1,000 senders. Before, all senders were locked at once: with hundreds of thousands of them, mails had to wait for a second, or several with a slow disk.
+
+**Changed:**
+
+- The index `messages_ratelimit_id_foreign` is dropped, as the foreign key can use the new one. 1.0 and 1.1.0 work with the new schema too.
+
 ## [v1.1.0](https://github.com/onlime/policyd-rate-guard/releases/tag/v1.1.0) (2026-12-27)
 
 Reports abuse: a stolen password used by a botnet now shows in the log and in the webhook. Includes database migrations, see "Upgrading from 1.0" in the README. Use the Ansible role [`onlime.policyd_rate_guard`](https://github.com/onlime/ansible-role-policyd-rate-guard) v1.1.0.
