@@ -8,7 +8,7 @@ tests are skipped.
 import logging
 import os
 import uuid
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -80,7 +80,7 @@ def apply_migrations(settings: DbSettings, before: str | None = None) -> None:
 
 
 @contextmanager
-def fresh_database() -> Iterator[DbSettings]:
+def fresh_database() -> Generator[DbSettings]:
     """An empty database on the server of TEST_DATABASE_URL, without any tables, dropped at the end."""
     url = os.environ.get('TEST_DATABASE_URL')
     if not url:

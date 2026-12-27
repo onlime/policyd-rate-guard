@@ -12,7 +12,7 @@ import contextvars
 import logging
 import logging.handlers
 import sys
-from collections.abc import Iterator
+from collections.abc import Generator
 from contextlib import contextmanager
 
 from .config import Settings
@@ -28,7 +28,7 @@ logger = logging.getLogger(LOGGER_NAME)
 
 
 @contextmanager
-def queue_id_context(queue_id: str | None) -> Iterator[None]:
+def queue_id_context(queue_id: str | None) -> Generator[None]:
     """Prefix log lines with the queue ID (from the request: escaped and capped, it could come from any client)."""
     token = queue_id_var.set(sanitize(queue_id, 64) if queue_id else None)
     try:

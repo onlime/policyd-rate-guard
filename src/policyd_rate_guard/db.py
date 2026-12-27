@@ -4,7 +4,7 @@ Without timeouts, a slow or locked MySQL server lets requests pile up until ``ma
 exhausted, which on a mail server also breaks Postfix's own MySQL lookups.
 """
 
-from collections.abc import Iterator, Sequence
+from collections.abc import Generator, Sequence
 from contextlib import contextmanager
 from typing import Any, Protocol
 
@@ -84,7 +84,7 @@ class Database:
         )
 
     @contextmanager
-    def connection(self) -> Iterator[Connection]:
+    def connection(self) -> Generator[Connection]:
         conn: Connection = self._pool.connection()
         try:
             yield conn
