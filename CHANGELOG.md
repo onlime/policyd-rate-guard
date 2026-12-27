@@ -1,5 +1,32 @@
 # CHANGELOG
 
+## [v1.1.0](https://github.com/onlime/policyd-rate-guard/releases/tag/v1.1.0) (2026-12-27)
+
+Reports abuse: a stolen password used by a botnet now shows in the log and in the webhook. Includes database migrations, see "Upgrading from 1.0" in the README. Use the Ansible role [`onlime.policyd_rate_guard`](https://github.com/onlime/ansible-role-policyd-rate-guard) v1.1.0.
+
+**Added:**
+
+- **Summary when a sender reaches the quota:** the number of messages, blocked messages, different client IPs and different networks (IPv4 `/16`, IPv6 `/32`) of the last 24 hours, in the log line of the message that reached the quota and in the webhook payload (`messages_24h`, `blocked_24h`, `client_ips_24h`, `networks_24h`). The last 24 hours, because the counters are reset at midnight, and a sender blocked shortly afterwards would look harmless.
+- **Alert on many networks, also below the quota:** with the new setting `NETWORKS_ALERT_THRESHOLD` (off by default), a sender that has sent from this many different networks within 24 hours is logged as a WARNING (`status=ACCEPTED (MANY_NETWORKS)`, with the same numbers) and reported to the webhook, at most once in 24 hours. It doesn't block anything.
+- New key `event` in the webhook payload: `quota_reached` or `many_networks`. **Before you set `NETWORKS_ALERT_THRESHOLD`, make sure that the receiving side looks at it**, otherwise it takes the alert for a reached quota. All new keys can be used as placeholders in `WEBHOOK_URL`.
+- The `messages` table has the client's HELO name and the SASL method (`helo`, `sasl_method`), which were only in the log.
+
+**Removed:**
+
+- The columns `cc_addr`, `bcc_addr` and `subject` of the `messages` table. They have always been empty, and there is no way to fill them: Postfix only passes the data of the SMTP session and the envelope to a policy service. `Cc` and `Subject` are message headers, which aren't part of the [policy protocol](https://www.postfix.org/SMTPD_POLICY_README.html), and Postfix asks at the `DATA` command, before the client has sent the message (so they aren't in the queue yet either). `Bcc` recipients can't be told apart from others: they only show up as envelope recipients, included in `rcpt_count`. See "What can't be logged" in the README.
+
+**Changed:**
+
+- New index on `messages` (`ratelimit_id`, `created_at`) and new column `networks_alerted_at` in `ratelimits`. `check` covers the new statements, so a deployment stops if the migrations are missing.
+- **The database should be `utf8mb4`.** The Ansible role creates it that way, and the setup in the README now does too. If you created yours by hand, check it with ``SHOW CREATE TABLE `messages` ``: with another charset, a message whose HELO name has an emoji is counted, but not stored. ``ALTER TABLE `messages` CONVERT TO CHARACTER SET utf8mb4`` fixes that. It blocks writes to the table while it runs, so do it at a quiet time.
+- **Log format:** the line of a message that is reported (reached quota or many networks) has the numbers of the last 24 hours before `status=`, which stays at the end of the line. The brackets after the status can have several reasons, separated by a comma, e.g. `status=BLOCKED (QUOTA_LIMIT_REACHED, MANY_NETWORKS)`. The lines of all other messages are unchanged.
+- The existing keys of the webhook payload are unchanged. 1.0 works with the new schema too, so there is no need to undo the migrations for a way back.
+
+**Fixed:**
+
+- A restart waits up to 2 s for a message that is still being counted after its answer (`FAIL_ACTION` after 8 s, with a slow database). 1.0 didn't, so the webhook of a sender that reached the quota with this message was lost (logged at ERROR).
+- A webhook call that can't be started because the system has no more threads is logged at ERROR.
+
 ## [v1.0.0](https://github.com/onlime/policyd-rate-guard/releases/tag/v1.0.0) (2026-11-08)
 
 A rewrite for Debian 13 (Python 3.13+, Postfix 3.10, systemd 257) with several security fixes. **Upgrade the Ansible role [`onlime.policyd_rate_guard`](https://github.com/onlime/ansible-role-policyd-rate-guard) to v1.0.0 together with this release**: the layout, the service user and the units changed, and role 0.x can't deploy it (see "Upgrading from 0.7.x" in the README).
