@@ -2,7 +2,8 @@
 
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 
@@ -75,6 +76,8 @@ class PolicyService:
         self.db = db
         self.logger = logger
         self._warned_states: set[str] = set()
+        self._checking: set[int] = set()  # senders whose networks are being checked (ratelimit_id)
+        self._checking_lock = threading.Lock()
 
     def precheck(self, request: PolicyRequest) -> Outcome | None:
         """Decide without the DB where possible (cheap, runs in the event loop). None means: needs ``decide()``."""
@@ -179,10 +182,11 @@ class PolicyService:
                 decision = replace(decision, blocked=self.settings.fail_action != Action.DUNNO)
             try:
                 store_message(conn, decision, record)
-                if quota_reached or threshold:
-                    activity = recent_activity(conn, decision.ratelimit_id)
-                    if threshold and activity.networks_24h >= threshold:
-                        many_networks = claim_alert(conn, decision.ratelimit_id)
+                with self._one_check_at_a_time(decision.ratelimit_id) as may_check:
+                    if quota_reached or (threshold and may_check):
+                        activity = recent_activity(conn, decision.ratelimit_id)
+                        if threshold and activity.networks_24h >= threshold:
+                            many_networks = claim_alert(conn, decision.ratelimit_id)
             except Exception:
                 # One ERROR per message: the server has already logged the timeout
                 level = logging.WARNING if timed_out else logging.ERROR
@@ -204,6 +208,24 @@ class PolicyService:
             payloads = tuple(self._payload(record, decision, event, activity) for event in events)
             outcome = replace(outcome, notify=payloads)
         return outcome
+
+    @contextmanager
+    def _one_check_at_a_time(self, ratelimit_id: int) -> Iterator[bool]:
+        """Whether this message may check the sender's networks: not while another message of the sender does.
+
+        The check reads all messages of the sender's last 24 hours. If all of its messages did that at the same time, a
+        single sender could occupy all workers, and other messages would get FAIL_ACTION without being counted. Nothing
+        is missed: the next check includes the messages that were skipped here.
+        """
+        with self._checking_lock:
+            may_check = ratelimit_id not in self._checking
+            self._checking.add(ratelimit_id)
+        try:
+            yield may_check
+        finally:
+            if may_check:
+                with self._checking_lock:
+                    self._checking.discard(ratelimit_id)
 
     def _log_decision(
         self, record: MessageRecord, decision: Decision, reason: str = '', activity: Activity | None = None

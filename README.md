@@ -196,7 +196,7 @@ FROM `messages` WHERE `created_at` > NOW() - INTERVAL 30 DAY AND `client_address
 GROUP BY `sender`, `day` ORDER BY `networks` DESC LIMIT 20;
 ```
 
-Both reports are written after Postfix got its answer, so they never delay or change a decision.
+Both reports are written after Postfix got its answer, so they can't change a decision. For the alert, the sender's last 24 hours are read again after each of its messages, but only by one message at a time: a single busy sender can't keep the daemon from answering others.
 
 ### Configure the API webhook (optional)
 

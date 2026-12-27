@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 from typing import Any
 from unittest.mock import MagicMock
@@ -423,6 +423,50 @@ def test_the_reports_run_after_the_answer(
     svc = service(make_settings(webhook=WEBHOOK, networks_alert_threshold=10), db)
     outcome = svc.decide(parse_request(postfix_request('u@example.com')), Handover(answers.append))
     assert [p.event for p in outcome.notify] == ['many_networks']
+
+
+def test_only_one_message_of_a_sender_checks_its_networks_at_a_time(
+    stub_db: Callable[..., MagicMock], make_settings: Callable[..., Settings], logger: logging.Logger
+) -> None:
+    """Otherwise a single sender could occupy all workers, and the messages of others would pass uncounted."""
+    checked: list[int] = []
+    decisions = {
+        'a@example.com': ACCEPTED,
+        'A@Example.com': ACCEPTED,  # the same sender for the database
+        'b@example.com': replace(ACCEPTED, ratelimit_id=2),
+        'a-crossed': CROSSED,
+    }
+
+    def send(sender: str) -> Outcome:
+        return svc.decide(parse_request(postfix_request(sender)))
+
+    def recent_activity(conn: Any, ratelimit_id: int) -> Activity:
+        checked.append(ratelimit_id)
+        if len(checked) == 1:  # more messages while the first one is still reading
+            assert send('a@example.com').action == send('A@Example.com').action == 'OK'
+            assert checked == [1]
+            send('b@example.com')
+            assert checked == [1, 2]
+            assert [p.networks_24h for p in send('a-crossed').notify] == [104]  # a reached quota has its numbers
+            assert checked == [1, 2, 1]
+            send('a@example.com')  # still the first one's turn
+            assert checked == [1, 2, 1]
+        if len(checked) == 4:
+            raise ConnectionError('MySQL server has gone away')
+        return ACTIVITY
+
+    db = stub_db(
+        ACCEPTED,
+        count_message=lambda conn, sender, *args: decisions[sender],
+        recent_activity=recent_activity,
+        claim_alert=MagicMock(return_value=False),
+    )
+    svc = service(make_settings(webhook=WEBHOOK, networks_alert_threshold=10), db)
+    send('a@example.com')
+    assert checked == [1, 2, 1]
+    for _ in range(2):  # and again afterwards, also if the check failed
+        send('a@example.com')
+    assert checked == [1, 2, 1, 1, 1]
 
 
 @pytest.mark.parametrize(('fail_action', 'status'), [('DUNNO', 'ACCEPTED'), ('DEFER_IF_PERMIT', 'BLOCKED')])

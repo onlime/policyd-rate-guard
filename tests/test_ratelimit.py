@@ -523,7 +523,8 @@ def test_a_message_can_reach_both_limits(
 def test_parallel_messages_alert_exactly_once(
     threshold: int, db: Database, sender: str, make_settings: Callable[..., Settings], logger: logging.Logger
 ) -> None:
-    """50 messages from 25 networks at the same time: neither several alerts nor none."""
+    """50 messages from 25 networks at the same time: not several alerts, and at the latest the next message alerts
+    (the last of the 50 may have been skipped, while another one was still checking)."""
     svc = alert_service(db, make_settings, logger, networks_alert_threshold=threshold)
     barrier = threading.Barrier(50)
 
@@ -533,6 +534,7 @@ def test_parallel_messages_alert_exactly_once(
 
     with ThreadPoolExecutor(50) as pool:
         outcomes = list(pool.map(one, range(50)))
+    outcomes.append(decide(svc, sender))
     assert {o.action for o in outcomes} == {'OK'}
     assert events(outcomes) == ['many_networks']
 
