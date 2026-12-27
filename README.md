@@ -81,7 +81,7 @@ PolicydRateGuard ships its recommended production setup in `deployment/`: a syst
    ```bash
    $ apt install git python3-venv
    $ useradd --system --no-create-home --shell /usr/sbin/nologin policyd-rate-guard
-   $ git clone --branch v1.1.0 https://github.com/onlime/policyd-rate-guard.git /opt/policyd-rate-guard
+   $ git clone --branch v1.1.1 https://github.com/onlime/policyd-rate-guard.git /opt/policyd-rate-guard
    $ cd /opt/policyd-rate-guard
    $ python3 -m venv venv
    $ venv/bin/pip install --only-binary=:all: .
@@ -164,7 +164,7 @@ All settings are environment variables, usually from `/etc/policyd-rate-guard/po
 | `LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, `CRITICAL` |
 | `LOG_FILE` | | Log file, e.g. `/var/log/policyd-rate-guard/policyd-rate-guard.log` |
 | `LOG_CONSOLE`, `SYSLOG` | `False` | Log to stderr (the journal under systemd) and/or syslog (`LOG_MAIL`). Without any of `LOG_FILE`, `LOG_CONSOLE`, `SYSLOG`, logs go to stderr. |
-| `MESSAGE_RETENTION` | `0` | Days to keep rows in `messages`; `0` keeps them forever |
+| `MESSAGE_RETENTION` | `0` | Days to keep rows in `messages`; `0` keeps them forever. The nightly cleanup deletes older ones in small batches with pauses, for 20 hours at most: with hundreds of millions of old rows, the first cleanup takes several nights. |
 | `SENTRY_DSN`, `SENTRY_ENVIRONMENT` | , `dev` | Error reporting to [Sentry](https://sentry.io/) |
 | `WEBHOOK_ENABLED` | `False` | Call a webhook when a sender reaches the quota (or sends from many networks), see below |
 | `WEBHOOK_URL`, `WEBHOOK_SECRET` | | Webhook URL, shared secret for the JWT (base64, at least 32 bytes) |
@@ -188,7 +188,7 @@ When a sender reaches the quota (once per period), the line also shows what it d
 
 An account whose password was stolen is often used by a botnet, with every message from another IP address. With `NETWORKS_ALERT_THRESHOLD`, that's reported long before the quota is reached: once a sender has sent from this many different networks (IPv4 `/16`, IPv6 `/32`) within 24 hours, the line of that message is logged at `WARNING` with the same numbers and `status=ACCEPTED (MANY_NETWORKS)`, at most once per sender in 24 hours. It only reports, nothing is blocked. Several reasons are separated by a comma, e.g. `status=BLOCKED (QUOTA_LIMIT_REACHED, MANY_NETWORKS)`.
 
-Pick a value well above what your users need: home, office and mobile are 3 networks, and devices at several sites sharing one account add up as well. 10 is a good start: on our mail servers, no legitimate sender had more than 7 on one day. This query shows how many networks your senders had on one of the last 30 days (IPv4 only):
+Pick a value well above what your users need: home, office and mobile are 3 networks, and devices at several sites sharing one account add up as well. 10 is a good start: on our mail servers, no legitimate sender had more than 7 on one day. This query shows how many networks your senders had on one of the last 30 days (IPv4 only). It reads all messages of these days, so take fewer if there are millions per day:
 
 ```sql
 SELECT `sender`, DATE(`created_at`) AS `day`, COUNT(DISTINCT SUBSTRING_INDEX(`client_address`, '.', 2)) AS `networks`
@@ -196,7 +196,7 @@ FROM `messages` WHERE `created_at` > NOW() - INTERVAL 30 DAY AND `client_address
 GROUP BY `sender`, `day` ORDER BY `networks` DESC LIMIT 20;
 ```
 
-Both reports are written after Postfix got its answer, so they can't change a decision. For the alert, the sender's last 24 hours are read again after each of its messages, but only by one message at a time: a single busy sender can't keep the daemon from answering others.
+Both reports are written after Postfix got its answer, so they can't change a decision. For the alert, the sender's last 24 hours are read again after each of its messages, but only by one message at a time: busy senders can't keep the daemon from answering others. On a very busy server, the alert can come a few messages later for that reason.
 
 ### Configure the API webhook (optional)
 
@@ -305,7 +305,7 @@ Read the notes on the version you come from first, see below. With Ansible, then
 
 ```bash
 $ cd /opt/policyd-rate-guard
-$ git fetch --tags && git checkout v1.1.0
+$ git fetch --tags && git checkout v1.1.1
 $ rm -rf build
 $ venv/bin/pip install --only-binary=:all: .
 $ venv/bin/yoyo apply --config /etc/policyd-rate-guard/yoyo.ini
@@ -313,10 +313,21 @@ $ POLICYD_ENV_FILE=/etc/policyd-rate-guard/policyd-rate-guard.env venv/bin/polic
 $ systemctl restart policyd-rate-guard.service
 ```
 
+### Large databases
+
+The migrations of 1.1 build an index on `messages` while mail is being counted. For 50 million rows on a fast SSD, that took about a minute, no request failed, and the slowest one waited 1.1 seconds. From tens of millions of rows on:
+
+- **Temporary files:** MySQL needs about 70 bytes per row for that (3.5 GB for 50 million rows), by default in `/tmp`, which is in memory on Debian 13. Use a directory on a disk instead, which MySQL can write to and which is not its data directory: `SET GLOBAL innodb_tmpdir = '/srv/mysql-tmp'`. On MariaDB, set `innodb_tmpdir` the same way.
+- **Time:** run the upgrade in `tmux` or `screen`, also with Ansible, so that a lost connection doesn't interrupt a migration.
+
+### Upgrading from 1.1.0
+
+One migration replaces the index of 1.1.0 by one with more columns, and drops one that's no longer needed. Don't run it during a database backup. Nothing else changes.
+
 ### Upgrading from 1.0
 
 - The migrations drop the columns `cc_addr`, `bcc_addr` and `subject` of `messages`. They are empty, but a query of your own that selects them would fail.
-- They run while mail is being counted: the index on `messages` is built online (about a second for 900,000 messages in our test), the columns are changed instantly. Don't run them during a database backup. A migration that can't get its lock within 10 s gives up and changes nothing (yoyo reports `SAVEPOINT … does not exist` last, and `Lock wait timeout exceeded` above it): just run `yoyo apply` again.
+- They run while mail is being counted: the index on `messages` is built online (about a second for 900,000 messages in our test, see above for large databases), the columns are changed instantly. Don't run them during a database backup. A migration that can't get its lock within 10 s gives up and changes nothing (yoyo reports `SAVEPOINT … does not exist` last, and `Lock wait timeout exceeded` above it): just run `yoyo apply` again.
 - The webhook payload has new keys, and with `NETWORKS_ALERT_THRESHOLD` the webhook is also called for senders **below** the quota. Before you set it, make sure that the receiving side looks at `event`, otherwise it takes the alert for a reached quota.
 - To go back, check out `v1.0.0`, install it and restart. It works with the new schema too, so leave the migrations in place.
 
@@ -328,7 +339,7 @@ With Ansible, see "Upgrading from 0.x" in the [role's README](https://github.com
 2. Don't reuse the old checkout: 0.x deployments made it owned by `postfix`, so it must be considered untrusted. Move it aside, clone the release fresh as root and create a new venv (steps 2–4 of the [setup](#setup)).
 3. Move the configuration from `/opt/policyd-rate-guard/.env` to `/etc/policyd-rate-guard/policyd-rate-guard.env`, and `yoyo.ini` to `/etc/policyd-rate-guard/yoyo.ini` with an absolute `sources = /opt/policyd-rate-guard/database/migrations`. Delete the old files, they were world-readable: rotate the passwords, and the webhook secret on both sides at the same time (a mismatch makes every webhook call fail).
 4. Replace `run.py`/`cleanup.py` in custom units or scripts with `venv/bin/policyd-rate-guard serve` / `cleanup`.
-5. Set `MESSAGE_RETENTION` if you haven't: 0.x kept all messages forever by default. The first cleanup purges the backlog in batches.
+5. Set `MESSAGE_RETENTION` if you haven't: 0.x kept all messages forever by default. The first cleanups purge the backlog in batches.
 6. A unix socket is no longer bound by the daemon: remove `SOCKET=/path` (rejected at startup) and set it up in the socket unit instead (`ListenStream=`, see [Configure Postfix](#configure-postfix)).
 7. The webhook always sends a JWT: remove `WEBHOOK_USE_JWT=False` and a `{token}` in `WEBHOOK_URL`, and verify the JWT on the receiving side (see [Configure the API webhook](#configure-the-api-webhook-optional)).
 8. `LOG_FILE` must be below `/var/log/policyd-rate-guard/`, the only log directory the hardened unit can write to (`LogsDirectory=`). A log file elsewhere makes the service fail at startup.
@@ -447,9 +458,9 @@ $ yoyo apply
 Update `__version__` in `src/policyd_rate_guard/__init__.py` and `CHANGELOG.md`, push a tag `vX.Y.Z` and create the GitHub release with the changelog section:
 
 ```bash
-$ git tag -a v1.1.0 -m v1.1.0 && git push origin v1.1.0
-$ awk '/^## / { if (f) exit; if (index($0, "[v1.1.0]")) { f = 1; next } } f' CHANGELOG.md > /tmp/release-notes.md
-$ gh release create v1.1.0 --verify-tag --title v1.1.0 --notes-file /tmp/release-notes.md
+$ git tag -a v1.1.1 -m v1.1.1 && git push origin v1.1.1
+$ awk '/^## / { if (f) exit; if (index($0, "[v1.1.1]")) { f = 1; next } } f' CHANGELOG.md > /tmp/release-notes.md
+$ gh release create v1.1.1 --verify-tag --title v1.1.1 --notes-file /tmp/release-notes.md
 ```
 
 ## Credits 🙏

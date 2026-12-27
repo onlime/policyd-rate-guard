@@ -1,4 +1,5 @@
 import logging
+import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import asdict, replace
@@ -425,16 +426,15 @@ def test_the_reports_run_after_the_answer(
     assert [p.event for p in outcome.notify] == ['many_networks']
 
 
-def test_only_one_message_of_a_sender_checks_its_networks_at_a_time(
+def test_only_one_message_at_a_time_checks_networks(
     stub_db: Callable[..., MagicMock], make_settings: Callable[..., Settings], logger: logging.Logger
 ) -> None:
-    """Otherwise a single sender could occupy all workers, and the messages of others would pass uncounted."""
+    """Of all senders: otherwise a few busy ones could occupy all workers, and other messages would pass uncounted."""
     checked: list[int] = []
     decisions = {
         'a@example.com': ACCEPTED,
-        'A@Example.com': ACCEPTED,  # the same sender for the database
         'b@example.com': replace(ACCEPTED, ratelimit_id=2),
-        'a-crossed': CROSSED,
+        'c@example.com': replace(CROSSED, ratelimit_id=3),
     }
 
     def send(sender: str) -> Outcome:
@@ -443,14 +443,12 @@ def test_only_one_message_of_a_sender_checks_its_networks_at_a_time(
     def recent_activity(conn: Any, ratelimit_id: int) -> Activity:
         checked.append(ratelimit_id)
         if len(checked) == 1:  # more messages while the first one is still reading
-            assert send('a@example.com').action == send('A@Example.com').action == 'OK'
+            assert send('a@example.com').action == send('b@example.com').action == 'OK'
             assert checked == [1]
-            send('b@example.com')
-            assert checked == [1, 2]
-            assert [p.networks_24h for p in send('a-crossed').notify] == [104]  # a reached quota has its numbers
-            assert checked == [1, 2, 1]
-            send('a@example.com')  # still the first one's turn
-            assert checked == [1, 2, 1]
+            assert [p.networks_24h for p in send('c@example.com').notify] == [104]  # a reached quota has its numbers
+            assert checked == [1, 3]
+            send('b@example.com')  # still the first one's turn
+            assert checked == [1, 3]
         if len(checked) == 4:
             raise ConnectionError('MySQL server has gone away')
         return ACTIVITY
@@ -462,11 +460,13 @@ def test_only_one_message_of_a_sender_checks_its_networks_at_a_time(
         claim_alert=MagicMock(return_value=False),
     )
     svc = service(make_settings(webhook=WEBHOOK, networks_alert_threshold=10), db)
+    started = time.monotonic()
     send('a@example.com')
-    assert checked == [1, 2, 1]
-    for _ in range(2):  # and again afterwards, also if the check failed
-        send('a@example.com')
-    assert checked == [1, 2, 1, 1, 1]
+    assert checked == [1, 3]
+    assert time.monotonic() - started < 1  # skipped, not waiting for its turn: that would keep the workers busy too
+    for sender in ('b@example.com', 'a@example.com', 'b@example.com'):  # and again afterwards, also if one failed
+        send(sender)
+    assert checked == [1, 3, 2, 1, 2]
 
 
 @pytest.mark.parametrize(('fail_action', 'status'), [('DUNNO', 'ACCEPTED'), ('DEFER_IF_PERMIT', 'BLOCKED')])

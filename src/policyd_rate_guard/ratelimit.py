@@ -42,7 +42,8 @@ VALUES (%(ratelimit_id)s, %(msgid)s, %(sender)s, %(rcpt_count)s, %(blocked)s, %(
 
 # What a sender did in the last 24 hours. Not in the current period: the counters are reset at midnight, and a report
 # shortly afterwards would only show the first few messages. The hint keeps the optimizer from reading all messages of
-# the sender (up to MESSAGE_RETENTION days), and makes `check` fail without the index.
+# the sender (up to MESSAGE_RETENTION days), and makes `check` fail without the index. The index has all columns of the
+# query: reading each row from the table takes seconds for a busy sender if they aren't in memory.
 ACTIVITY_SQL = """
 SELECT `client_address`, COUNT(*) AS `messages`, SUM(`blocked`) AS `blocked`
 FROM `messages` FORCE INDEX (`messages_ratelimit_id_created_at_index`)
@@ -57,10 +58,13 @@ WHERE `id` = %(ratelimit_id)s
     AND (`networks_alerted_at` IS NULL OR `networks_alerted_at` <= DATE_SUB(NOW(), INTERVAL 24 HOUR))
 """
 
-# Counters and (unless locked) quotas are reset in one statement; `updated_at` is kept.
+# Counters and (unless locked) quotas are reset in one statement, `updated_at` is kept. In batches: a message waits
+# while its sender is locked, and hundreds of thousands at once could take longer than DB_LOCK_WAIT_TIMEOUT.
+RESET_SELECT_SQL = 'SELECT `id` FROM `ratelimits` WHERE `id` > %(after)s ORDER BY `id` LIMIT %(batch)s'
 RESET_SQL = """
 UPDATE `ratelimits` SET `msg_counter` = 0, `rcpt_counter` = 0,
     `quota` = IF(`quota_locked`, `quota`, `quota_reset`), `updated_at` = `updated_at`
+WHERE `id` IN %(ids)s
 """
 
 # A batch of old messages in the order of the created_at index (which carries the id), then deleted by id. A DELETE
@@ -77,6 +81,15 @@ CHECK_DELETE_SQL = 'DELETE FROM `messages` WHERE `id` = 0'
 CHECK_SENDER = 'policyd-rate-guard-check@invalid'
 
 MAX_DEADLOCK_RETRIES = 3
+
+# Rows per transaction of the cleanup. Far below the read timeout even if every row has to be read from a slow disk.
+BATCH_SIZE = 1000
+# A first purge of hundreds of millions of messages can take days. While it runs, systemd doesn't start the next
+# cleanup, and the counters wouldn't be reset.
+PURGE_MAX_SECONDS = 20 * 3600
+# After each batch, the purge pauses for this many times its duration: otherwise it could keep a slow disk so busy that
+# messages aren't counted in time
+PURGE_PAUSE = 4
 
 # Column sizes of the `messages` and `ratelimits` tables
 SENDER_MAX = 255
@@ -241,24 +254,33 @@ def claim_alert(conn: Connection, ratelimit_id: int) -> bool:
     return claimed == 1
 
 
-def reset_counters(db: Database) -> int:
+def reset_counters(db: Database, batch_size: int = BATCH_SIZE) -> int:
     """Reset all counters, and quotas that aren't locked. Returns the number of changed rows."""
-    with db.connection() as conn:
-        conn.begin()
-        cursor = conn.cursor()
-        try:
-            changed = cursor.execute(RESET_SQL)
-            conn.commit()
-        finally:
-            cursor.close()
-    return changed
-
-
-def purge_messages(db: Database, days: int, batch_size: int = 10000) -> int:
-    """Delete messages older than ``days`` in batches (short locks, even for a first purge of years of rows)."""
-    deleted = 0
+    changed = last_id = 0
     with db.connection() as conn:
         while True:
+            conn.begin()
+            cursor = conn.cursor()
+            try:
+                cursor.execute(RESET_SELECT_SQL, {'after': last_id, 'batch': batch_size})
+                ids = [row['id'] for row in cursor.fetchall()]
+                if ids:
+                    changed += cursor.execute(RESET_SQL, {'ids': ids})
+                    last_id = ids[-1]
+                conn.commit()
+            finally:
+                cursor.close()
+            if len(ids) < batch_size:
+                return changed
+
+
+def purge_messages(db: Database, days: int, batch_size: int = BATCH_SIZE) -> int:
+    """Delete messages older than ``days`` in batches. Stops after PURGE_MAX_SECONDS, the next night goes on."""
+    deleted = 0
+    stop = time.monotonic() + PURGE_MAX_SECONDS
+    with db.connection() as conn:
+        while True:
+            started = time.monotonic()
             conn.begin()
             cursor = conn.cursor()
             try:
@@ -269,8 +291,10 @@ def purge_messages(db: Database, days: int, batch_size: int = 10000) -> int:
                 conn.commit()
             finally:
                 cursor.close()
-            if len(ids) < batch_size:
+            finished = time.monotonic()
+            if len(ids) < batch_size or finished > stop:
                 return deleted
+            time.sleep(PURGE_PAUSE * (finished - started))
 
 
 def check_writes(db: Database, default_quota: int) -> None:
@@ -299,7 +323,9 @@ def check_writes(db: Database, default_quota: int) -> None:
             cursor.execute(CLAIM_ALERT_SQL, {'ratelimit_id': ratelimit_id})
             cursor.execute(CHECK_DELETE_SQL)
             # the cleanup's statements (e.g. the purge needs the index on created_at)
-            cursor.execute(RESET_SQL + 'WHERE `sender` = %(sender)s', params)
+            cursor.execute(RESET_SELECT_SQL, {'after': 0, 'batch': 1})
+            cursor.fetchall()
+            cursor.execute(RESET_SQL, {'ids': [ratelimit_id]})
             cursor.execute(PURGE_SELECT_SQL, {'days': 0, 'batch': 1})
             cursor.fetchall()
         finally:

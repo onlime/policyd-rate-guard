@@ -2,7 +2,7 @@
 
 import logging
 import threading
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
@@ -76,8 +76,7 @@ class PolicyService:
         self.db = db
         self.logger = logger
         self._warned_states: set[str] = set()
-        self._checking: set[int] = set()  # senders whose networks are being checked (ratelimit_id)
-        self._checking_lock = threading.Lock()
+        self._check_lock = threading.Lock()  # held while a message checks its sender's networks
 
     def precheck(self, request: PolicyRequest) -> Outcome | None:
         """Decide without the DB where possible (cheap, runs in the event loop). None means: needs ``decide()``."""
@@ -182,7 +181,7 @@ class PolicyService:
                 decision = replace(decision, blocked=self.settings.fail_action != Action.DUNNO)
             try:
                 store_message(conn, decision, record)
-                with self._one_check_at_a_time(decision.ratelimit_id) as may_check:
+                with self._network_check() as may_check:
                     if quota_reached or (threshold and may_check):
                         activity = recent_activity(conn, decision.ratelimit_id)
                         if threshold and activity.networks_24h >= threshold:
@@ -210,22 +209,19 @@ class PolicyService:
         return outcome
 
     @contextmanager
-    def _one_check_at_a_time(self, ratelimit_id: int) -> Iterator[bool]:
-        """Whether this message may check the sender's networks: not while another message of the sender does.
+    def _network_check(self) -> Generator[bool]:
+        """Whether this message may check its sender's networks: only one message at a time does, of all senders.
 
-        The check reads all messages of the sender's last 24 hours. If all of its messages did that at the same time, a
-        single sender could occupy all workers, and other messages would get FAIL_ACTION without being counted. Nothing
-        is missed: the next check includes the messages that were skipped here.
+        The check reads all messages of the sender's last 24 hours. If many messages of busy senders did that at once,
+        they would occupy all workers, and other messages would get FAIL_ACTION without being counted. Nothing is
+        missed: the sender's next check includes the messages that were skipped here.
         """
-        with self._checking_lock:
-            may_check = ratelimit_id not in self._checking
-            self._checking.add(ratelimit_id)
+        may_check = self._check_lock.acquire(blocking=False)
         try:
             yield may_check
         finally:
             if may_check:
-                with self._checking_lock:
-                    self._checking.discard(ratelimit_id)
+                self._check_lock.release()
 
     def _log_decision(
         self, record: MessageRecord, decision: Decision, reason: str = '', activity: Activity | None = None

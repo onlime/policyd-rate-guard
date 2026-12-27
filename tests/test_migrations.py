@@ -77,12 +77,52 @@ def test_upgrade_from_1_0_under_load() -> None:
             assert (row['msgid'], row['client_name']) == ('OLD0', 'client.example.net')
             assert (row['helo'], row['sasl_method']) == (None, None)
             assert not {'cc_addr', 'bcc_addr', 'subject'} & row.keys()
+            with conn.cursor() as cursor:
+                cursor.execute('SHOW INDEX FROM `messages`')
+                assert [(i['Key_name'], i['Column_name']) for i in cursor.fetchall()] == [
+                    ('PRIMARY', 'id'),
+                    ('messages_created_at_index', 'created_at'),
+                    *[
+                        ('messages_ratelimit_id_created_at_index', column)
+                        for column in ('ratelimit_id', 'created_at', 'client_address', 'blocked')
+                    ],
+                ]
+                # the foreign key still works with the new index
+                cursor.execute('DELETE FROM `ratelimits`')
+                cursor.execute('SELECT COUNT(*) AS n FROM `messages` WHERE `ratelimit_id` IS NOT NULL')
+                assert cursor.fetchone() == {'n': 0}
         finally:
             conn.close()
             other.close()
         database = Database(settings)
         check_writes(database, 1000)
         database.close()
+
+
+@pytest.mark.db
+def test_the_index_of_1_1_0_is_replaced() -> None:
+    """The first migration of 1.1.0 built it with fewer columns. Now it builds the final one, so that an upgrade from
+    1.0 doesn't build two indexes on a table that can be huge."""
+    name = 'messages_ratelimit_id_created_at_index'
+
+    def columns() -> list[str]:
+        with conn.cursor() as cursor:
+            cursor.execute('SHOW INDEX FROM `messages` WHERE `Key_name` = %s', (name,))
+            return [row['Column_name'] for row in cursor.fetchall()]
+
+    with fresh_database() as settings:
+        apply_migrations(settings, before='20261227_02')
+        conn = connect(settings)
+        try:
+            assert columns() == ['ratelimit_id', 'created_at', 'client_address', 'blocked']
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    f'ALTER TABLE `messages` DROP INDEX `{name}`, ADD INDEX `{name}` (`ratelimit_id`, `created_at`)'
+                )
+            apply_migrations(settings)
+            assert columns() == ['ratelimit_id', 'created_at', 'client_address', 'blocked']
+        finally:
+            conn.close()
 
 
 @pytest.mark.db

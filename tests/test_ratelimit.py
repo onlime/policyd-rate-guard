@@ -13,6 +13,7 @@ from unittest.mock import MagicMock
 import pymysql
 import pytest
 
+from policyd_rate_guard import ratelimit as ratelimit_module
 from policyd_rate_guard.config import DbSettings, Settings, TcpAddress, WebhookSettings
 from policyd_rate_guard.db import Database, mysql_errno
 from policyd_rate_guard.protocol import parse_request
@@ -253,7 +254,31 @@ def test_reset_counters(db: Database, raw_db: Any, sender: str) -> None:
 
 
 @pytest.mark.db
-def test_purge_in_batches(db: Database, raw_db: Any, sender: str) -> None:
+def test_reset_in_batches(db_settings: DbSettings, raw_db: Any, sender: str) -> None:
+    """Every batch has its own transaction: a message only has to wait for the batch of its sender."""
+    names = [f'{i}-{sender}' for i in range(5)]
+    with raw_db.cursor() as cursor:
+        cursor.execute('DELETE FROM `ratelimits`')
+        cursor.executemany('INSERT INTO `ratelimits` (`sender`, `msg_counter`) VALUES (%s, 5)', [(n,) for n in names])
+    database = Database(replace(db_settings, lock_wait_timeout=1))
+    try:
+        with raw_db.cursor() as cursor:
+            cursor.execute('START TRANSACTION')
+            cursor.execute('SELECT * FROM `ratelimits` WHERE `sender` = %s FOR UPDATE', (names[4],))
+            with pytest.raises(pymysql.err.OperationalError, match='Lock wait timeout'):
+                reset_counters(database, batch_size=2)
+            cursor.execute('ROLLBACK')
+        assert [counters(raw_db, name)['msg_counter'] for name in names] == [0, 0, 0, 0, 5]
+        assert reset_counters(database, batch_size=2) == 1
+        assert counters(raw_db, names[4])['msg_counter'] == 0
+    finally:
+        database.close()
+
+
+@pytest.mark.db
+def test_purge_in_batches(db: Database, raw_db: Any, sender: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    pauses: list[float] = []
+    monkeypatch.setattr(time, 'sleep', pauses.append)
     with raw_db.cursor() as cursor:
         cursor.execute('DELETE FROM `messages`')
         rows = [(sender, 400) for _ in range(25)] + [(sender, 10) for _ in range(5)]
@@ -262,10 +287,29 @@ def test_purge_in_batches(db: Database, raw_db: Any, sender: str) -> None:
             'VALUES (%s, 1, 0, DATE_SUB(NOW(), INTERVAL %s DAY))',
             rows,
         )
+    started = time.monotonic()
     assert purge_messages(db, days=365, batch_size=10) == 25
+    # most of the time is left for the messages that are being counted
+    assert len(pauses) == 2
+    assert 0 < sum(pauses) < 4 * (time.monotonic() - started)
     with raw_db.cursor() as cursor:
         cursor.execute('SELECT COUNT(*) AS n FROM `messages`')
         assert cursor.fetchone() == {'n': 5}
+
+
+@pytest.mark.db
+def test_a_long_purge_stops_and_goes_on_the_next_night(
+    db: Database, raw_db: Any, sender: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The next cleanup isn't started while one is running, and the counters wouldn't be reset."""
+    with raw_db.cursor() as cursor:
+        cursor.execute('DELETE FROM `messages`')
+        cursor.executemany(
+            "INSERT INTO `messages` (`sender`, `rcpt_count`, `blocked`, `created_at`) VALUES (%s, 1, 0, '2020-01-01')",
+            [(sender,)] * 25,
+        )
+    monkeypatch.setattr(ratelimit_module, 'PURGE_MAX_SECONDS', 0)
+    assert [purge_messages(db, days=365, batch_size=10) for _ in range(4)] == [10, 10, 5, 0]
 
 
 @pytest.mark.db
@@ -548,6 +592,7 @@ def test_the_last_24_hours_are_read_through_the_index(raw_db: Any) -> None:
         cursor.execute('EXPLAIN ' + ACTIVITY_SQL, {'ratelimit_id': 1})
         (plan,) = cursor.fetchall()
     assert (plan['key'], plan['type']) == ('messages_ratelimit_id_created_at_index', 'range')
+    assert 'Using index' in plan['Extra']  # not a single row from the table
 
 
 @pytest.mark.db
@@ -563,6 +608,11 @@ def test_the_last_24_hours_are_read_through_the_index(raw_db: Any) -> None:
             'ALTER TABLE `messages` RENAME INDEX `messages_ratelimit_id_created_at_index` TO `x`',
             'ALTER TABLE `messages` RENAME INDEX `x` TO `messages_ratelimit_id_created_at_index`',
             'messages_ratelimit_id_created_at_index',
+        ),
+        (
+            'ALTER TABLE `ratelimits` RENAME COLUMN `quota_locked` TO `x`',  # only the nightly reset reads it
+            'ALTER TABLE `ratelimits` RENAME COLUMN `x` TO `quota_locked`',
+            'quota_locked',
         ),
         (
             'ALTER TABLE `messages` RENAME COLUMN `helo` TO `x`',
